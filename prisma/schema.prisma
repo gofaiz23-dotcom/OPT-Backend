@@ -1,0 +1,37 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// DATABASE_URL = Giga DB (hawaslytechgigadb). AddToCartOrder lives here.
+// NODE_DATABASE_URL = Node DB for Brands_Main_Sku_Inventory (see nodeDatabase.js).
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Homelegance add-to-cart automation state for OPT orders (Giga DB).
+/// Doc/label URLs live inside listingJson / orderJson (no separate docs columns).
+model AddToCartOrder {
+  id          Int      @id @default(autoincrement())
+  orderId     String   @unique @map("order_id")
+  brand       String
+  marketplace String
+  listingJson Json     @map("listing_json")
+  orderJson   Json     @map("order_json")
+  /// Products attempted / added on Homelegance: [{ subSku, qtyRequested, qtyAdded, mainSku, subUrl, status, error }]
+  cartItems   Json     @default("[]") @map("cart_items")
+  /// Fast UI gate: true only when every requested line was added
+  addedToCart Boolean  @default(false) @map("added_to_cart")
+  /// pending | adding | cart_ready | failed | partial
+  status      String   @default("pending")
+  errorMessage String? @map("error_message")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([brand])
+  @@index([marketplace])
+  @@index([addedToCart])
+  @@index([status])
+  @@index([createdAt])
+  @@map("AddToCartOrder")
+}

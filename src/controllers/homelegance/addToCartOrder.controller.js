@@ -1,9 +1,15 @@
+import path from 'path';
 import AddToCartOrderModel from '../../models/homelegance/addToCartOrder.model.js';
 import { mergeCartIntoOrderJson } from '../../utils/homelegance/mergeCartIntoOrderJson.js';
 import { closeBrowserSession, runStep1Login } from '../../services/homelegance/step_1_login.service.js';
 import { runStep2SearchProduct } from '../../services/homelegance/step_2_search_product.service.js';
 import { runStep3AddToCart } from '../../services/homelegance/step_3_add_to_cart.service.js';
-import { runStep4Checkout } from '../../services/homelegance/step_4_checkout.service.js';
+import {
+  buildPoNumber,
+  resolveHomelegancePdfFile,
+  runFetchSalesOrderPdf,
+  runStep4Checkout,
+} from '../../services/homelegance/step_4_checkout.service.js';
 
 const runningJobs = new Set();
 /** orderId → { dryRun, action } */
@@ -40,10 +46,15 @@ function finalize(payload) {
     status: payload.status,
     dryRun: payload.dryRun,
     action: payload.action,
+    checkout: payload.checkout || null,
   });
 
   return {
-    success: payload.status === 'cart_ready' || payload.status === 'dry_run_ok',
+    success:
+      payload.status === 'cart_ready' ||
+      payload.status === 'order_placed' ||
+      payload.status === 'rehearsal_ok' ||
+      payload.status === 'dry_run_ok',
     addedToCart: Boolean(payload.addedToCart),
     status: payload.status,
     errorMessage: payload.errorMessage || null,
@@ -90,7 +101,8 @@ async function runSteps(opts = {}) {
     `[Homelegance] step2 products=${step2.products?.length || 0} success=${step2.success} error=${step2.error || '-'}`
   );
 
-  const foundProducts = (step2.products || []).filter((p) => p.status === 'found' && p.subUrl);
+  // Batch Input needs model# + qty (subUrl optional)
+  const foundProducts = (step2.products || []).filter((p) => p.status === 'found' && p.subSku);
   if (!step2.products?.length || !foundProducts.length) {
     if (!dryRun) await closeBrowserSession();
     return finalize({
@@ -103,7 +115,7 @@ async function runSteps(opts = {}) {
       status: 'failed',
       errorMessage:
         step2.error ||
-        'Step 2: no Homelegance subUrl found in Brands_Main_Sku_Inventory (browser closed after login)',
+        'Step 2: no Homelegance models found (productCounts / MainSkuInventory)',
     });
   }
 
@@ -116,13 +128,17 @@ async function runSteps(opts = {}) {
     `[Homelegance] step3 cartItems=${step3.cartItems?.length || 0} success=${step3.success} error=${step3.error || '-'}`
   );
 
+  const stopBeforeConfirm = Boolean(opts.stopBeforeConfirm);
+
   let step4 = null;
   if (doCheckout) {
     step4 = await runStep4Checkout({
       cartItems: step3.cartItems,
       dryRun,
+      stopBeforeConfirm,
       orderJson: opts.orderJson,
       listingJson: opts.listingJson,
+      marketplace: opts.marketplace || 'Giga',
     });
     steps.push(step4);
   } else {
@@ -135,8 +151,14 @@ async function runSteps(opts = {}) {
     });
   }
 
-  if (!dryRun) {
+  // Rehearsal: leave browser open so you can inspect the Confirm Order page
+  if (!dryRun && !stopBeforeConfirm) {
     await closeBrowserSession();
+  } else if (!dryRun && stopBeforeConfirm) {
+    console.log('[Homelegance] rehearsal — browser stays open (~90s) then closes');
+    setTimeout(() => {
+      closeBrowserSession().catch(() => undefined);
+    }, 90000);
   }
 
   const cartItems = step3.cartItems || [];
@@ -148,7 +170,14 @@ async function runSteps(opts = {}) {
   let status = 'failed';
   if (dryRun) {
     status = step2.success && step3.success ? 'dry_run_ok' : 'dry_run_partial';
-  } else if (allAdded && (!doCheckout || step4?.success)) {
+  } else if (allAdded && doCheckout && stopBeforeConfirm && step4?.success) {
+    status = 'rehearsal_ok';
+  } else if (allAdded && doCheckout && step4?.success) {
+    status = 'order_placed';
+  } else if (allAdded && !doCheckout) {
+    status = 'cart_ready';
+  } else if (allAdded && doCheckout && !step4?.success) {
+    // Cart ok but checkout failed — keep cart_ready so UI still shows In cart
     status = 'cart_ready';
   } else if (cartItems.some((i) => i.qtyAdded > 0)) {
     status = 'partial';
@@ -178,11 +207,12 @@ async function processJob(orderId) {
 
   const opts = jobOptions.has(orderId)
     ? jobOptions.get(orderId)
-    : { dryRun: true, action: 'add_to_cart' };
+    : { dryRun: true, action: 'add_to_cart', stopBeforeConfirm: false };
   jobOptions.delete(orderId);
 
   const dryRun = Boolean(opts.dryRun);
   const action = resolveAction(opts.action);
+  const stopBeforeConfirm = Boolean(opts.stopBeforeConfirm);
 
   try {
     const row = await AddToCartOrderModel.findByOrderId(orderId);
@@ -196,6 +226,7 @@ async function processJob(orderId) {
       brand: row.brand,
       dryRun,
       action,
+      stopBeforeConfirm,
     });
 
     await AddToCartOrderModel.markResult(orderId, {
@@ -237,11 +268,27 @@ export async function addToCart(req, res) {
     const orderId = String(body.orderId).trim();
     const existing = await AddToCartOrderModel.findByOrderId(orderId);
 
-    if (existing?.addedToCart === true && existing.status === 'cart_ready' && !body.force) {
+    const actionPeek = resolveAction(body.action);
+
+    if (existing?.status === 'order_placed' && !body.force) {
       return res.status(200).json({
         success: true,
         queued: false,
-        message: 'Already added to cart. Pass force=true to re-run.',
+        message: 'Homelegance order already placed. Pass force=true to re-run.',
+        data: existing,
+      });
+    }
+
+    if (
+      existing?.addedToCart === true &&
+      existing.status === 'cart_ready' &&
+      actionPeek === 'add_to_cart' &&
+      !body.force
+    ) {
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'Already added to cart. Pass force=true to re-run, or action=place_order to checkout.',
         data: existing,
       });
     }
@@ -255,8 +302,15 @@ export async function addToCart(req, res) {
       });
     }
 
-    const dryRun = body.dryRun === false || body.dryRun === 'false' ? false : true;
-    const action = resolveAction(body.action);
+    // rehearsal / stopBeforeConfirm ⇒ live browser, stop before Confirm Order
+    const stopBeforeConfirm =
+      body.stopBeforeConfirm === true ||
+      body.stopBeforeConfirm === 'true' ||
+      body.rehearsal === true ||
+      body.rehearsal === 'true';
+    let dryRun = body.dryRun === false || body.dryRun === 'false' ? false : true;
+    if (stopBeforeConfirm) dryRun = false; // must open browser to rehearse
+    const action = stopBeforeConfirm ? 'place_order' : actionPeek;
 
     const row = await AddToCartOrderModel.upsertPending({
       orderId,
@@ -266,7 +320,7 @@ export async function addToCart(req, res) {
       orderJson: body.orderJson,
     });
 
-    jobOptions.set(orderId, { dryRun, action });
+    jobOptions.set(orderId, { dryRun, action, stopBeforeConfirm });
 
     setImmediate(() => {
       processJob(orderId).catch((e) =>
@@ -274,8 +328,11 @@ export async function addToCart(req, res) {
       );
     });
 
-    const actionLabel =
-      action === 'place_order' ? 'Place order (steps 1–4)' : 'Add to cart only (steps 1–3)';
+    const actionLabel = stopBeforeConfirm
+      ? 'Rehearsal (browser open — stop before Confirm Order)'
+      : action === 'place_order'
+        ? 'Place order (steps 1–4)'
+        : 'Add to cart only (steps 1–3)';
 
     return res.status(202).json({
       success: true,
@@ -371,6 +428,185 @@ export async function listCartOrders(req, res) {
       success: false,
       error: error.message || 'Failed to list cart orders',
       code: error.code || 'LIST_CART_ERROR',
+    });
+  }
+}
+
+/**
+ * POST /api/homelegance/add-to-cart/:orderId/fetch-pdf
+ * Login to Shop LA → Open Orders → search Purchase Order # → Save as PDF → stream file.
+ */
+export async function fetchOrderPdf(req, res) {
+  try {
+    const orderId = String(req.params.orderId || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ success: false, error: 'orderId required', code: 'VALIDATION_ERROR' });
+    }
+
+    const body = req.body || {};
+    const marketplace = String(body.marketplace || 'Giga').trim();
+    const brand = String(body.brand || 'Homelegance').trim();
+    const orderJson =
+      body.orderJson && typeof body.orderJson === 'object'
+        ? body.orderJson
+        : { orderNo: orderId };
+    if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
+
+    const purchaseOrder =
+      String(body.purchaseOrder || body.po || '').trim() ||
+      buildPoNumber(orderJson, marketplace);
+
+    // Ensure row exists without wiping placed/cart status
+    let row = await AddToCartOrderModel.findByOrderId(orderId);
+    if (!row) {
+      row = await AddToCartOrderModel.upsertPending({
+        orderId,
+        brand,
+        marketplace,
+        listingJson: body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : {},
+        orderJson,
+      });
+    }
+
+    if (runningJobs.has(orderId)) {
+      return res.status(409).json({
+        success: false,
+        error: 'Another Homelegance job is already running for this order',
+        code: 'JOB_IN_PROGRESS',
+      });
+    }
+
+    runningJobs.add(orderId);
+    let fetchResult;
+    try {
+      fetchResult = await runFetchSalesOrderPdf({
+        orderId,
+        brand: brand || 'Homelegance',
+        orderJson: row.orderJson || orderJson,
+        marketplace: row.marketplace || marketplace,
+        purchaseOrder,
+      });
+    } finally {
+      runningJobs.delete(orderId);
+    }
+
+    if (!fetchResult.success || !fetchResult.pdfDocs?.length) {
+      return res.status(404).json({
+        success: false,
+        error: fetchResult.error || 'PDF not found for this Purchase Order #',
+        code: 'PDF_FETCH_FAILED',
+        purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
+        salesOrder: fetchResult.salesOrder || null,
+      });
+    }
+
+    const pdfDocs = fetchResult.pdfDocs;
+    const prevHl = (row.orderJson && row.orderJson.homeleganceOrder) || {};
+    const nextOrderJson = {
+      ...(row.orderJson && typeof row.orderJson === 'object' ? row.orderJson : orderJson),
+      homeleganceOrder: {
+        ...prevHl,
+        purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
+        salesOrder: fetchResult.salesOrder || prevHl.salesOrder || null,
+        pdfDocs,
+        docUrls: pdfDocs.map((d) => d.url || d.relativePath || d.fileName).filter(Boolean),
+        updatedAt: new Date().toISOString(),
+      },
+    };
+
+    await AddToCartOrderModel.markResult(orderId, {
+      cartItems: row.cartItems || [],
+      addedToCart: row.addedToCart,
+      status: row.status || 'pending',
+      errorMessage: row.errorMessage || null,
+      orderJson: nextOrderJson,
+    });
+
+    const fileName = pdfDocs[0].fileName || path.basename(pdfDocs[0].filePath || '');
+    const full = resolveHomelegancePdfFile(fileName);
+    if (!full) {
+      return res.status(404).json({
+        success: false,
+        error: 'PDF fetched but file missing on disk',
+        code: 'PDF_FILE_MISSING',
+        fileName,
+        purchaseOrder: fetchResult.purchaseOrder,
+        salesOrder: fetchResult.salesOrder,
+      });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(full)}"`);
+    res.setHeader('X-Homelegance-Purchase-Order', fetchResult.purchaseOrder || purchaseOrder);
+    if (fetchResult.salesOrder) {
+      res.setHeader('X-Homelegance-Sales-Order', fetchResult.salesOrder);
+    }
+    return res.sendFile(full);
+  } catch (error) {
+    console.error('[Homelegance] fetchOrderPdf error:', error);
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to fetch PDF',
+      code: error.code || 'PDF_FETCH_ERROR',
+    });
+  }
+}
+
+/**
+ * GET /api/homelegance/add-to-cart/:orderId/pdf
+ * Download Homelegance order PDF saved after place (matched by Purchase Order #).
+ */
+export async function downloadOrderPdf(req, res) {
+  try {
+    const { orderId } = req.params;
+    const data = await AddToCartOrderModel.findByOrderId(orderId);
+    if (!data) {
+      return res.status(404).json({
+        success: false,
+        error: 'AddToCartOrder not found',
+        code: 'NOT_FOUND',
+      });
+    }
+
+    const hl = data.orderJson?.homeleganceOrder || {};
+    const pdfDocs = Array.isArray(hl.pdfDocs) ? hl.pdfDocs : [];
+    const requested = String(req.query.file || '').trim();
+
+    let chosen =
+      (requested && pdfDocs.find((d) => d.fileName === requested || path.basename(d.filePath || '') === requested)) ||
+      pdfDocs.find((d) => d.fileName || d.filePath) ||
+      null;
+
+    if (!chosen) {
+      return res.status(404).json({
+        success: false,
+        error: 'No Homelegance PDF saved for this order yet',
+        code: 'PDF_NOT_FOUND',
+        purchaseOrder: hl.purchaseOrder || hl.shipping?.po || null,
+        salesOrder: hl.salesOrder || null,
+      });
+    }
+
+    const fileName = chosen.fileName || path.basename(chosen.filePath || '');
+    const full = resolveHomelegancePdfFile(fileName) || (chosen.filePath && resolveHomelegancePdfFile(path.basename(chosen.filePath)));
+
+    if (!full) {
+      return res.status(404).json({
+        success: false,
+        error: 'PDF file missing on server',
+        code: 'PDF_FILE_MISSING',
+        fileName,
+      });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(full)}"`);
+    return res.sendFile(full);
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to download PDF',
+      code: error.code || 'PDF_DOWNLOAD_ERROR',
     });
   }
 }

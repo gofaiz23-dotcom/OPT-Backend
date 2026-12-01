@@ -6,12 +6,13 @@
  *   → Confirm Shipping Information (PO#, WILL CALL/DELIVERY, date, Ship To)
  *   → Confirm Order → Confirm Order
  *   → Surcharge Fee OK (if shown)
- *   → Open Orders: search Purchase Order # (= our PO#) → Sales Order # → Record Detail → Save as PDF
+ *   → Open Orders: search Purchase Order # (= our PO#) → Download column PDF (salesOrder2) → S3
  *
  * URLs seen:
  *   /nmember/tablePageInit.htm?...          Unsubmitted / Open Orders
  *   /nmember/shopOrderManage.htm?...        Create / edit draft
  *   /nmember/confirmOrderInfo.htm?...       Shipping + confirm
+ *   erpla.homelegance.com/j/s/salesOrder2…  Sales order PDF from Download column
  */
 import fs from 'fs';
 import path from 'path';
@@ -98,6 +99,35 @@ export function buildPoNumber(orderJson, marketplace) {
   const marketCode = marketplacePoCode(market);
   const num = orderNo.replace(/[^\w-]/g, '') || 'WEBPO';
   return `${monthLetter}${marketCode}-${num}`.slice(0, 40);
+}
+
+/**
+ * Prefer the PO we actually typed at checkout (stored on homeleganceOrder),
+ * e.g. NG-CS697262442 — never rebuild a new month-prefix when searching Open Orders.
+ */
+export function resolvePurchaseOrder(orderJson, marketplace, explicit) {
+  const fromExplicit = String(explicit || '').trim();
+  if (fromExplicit) return fromExplicit;
+
+  const oj = orderJson && typeof orderJson === 'object' ? orderJson : {};
+  const hl = oj.homeleganceOrder || oj?.orderJson?.homeleganceOrder || {};
+  const nested =
+    (oj.addToCartOrder && oj.addToCartOrder.orderJson && oj.addToCartOrder.orderJson.homeleganceOrder) ||
+    {};
+
+  const candidates = [
+    hl.purchaseOrder,
+    hl.shipping?.po,
+    nested.purchaseOrder,
+    nested.shipping?.po,
+    oj.purchaseOrder,
+    oj.po,
+  ];
+  for (const c of candidates) {
+    const v = String(c || '').trim();
+    if (v) return v;
+  }
+  return buildPoNumber(oj, marketplace);
 }
 
 async function clickVisibleButton(page, texts, { timeoutMs = 12000 } = {}) {
@@ -687,7 +717,256 @@ async function scrapeCheckoutSummary(page) {
 }
 
 /**
- * After place: Open Orders → search Purchase Order # (our PO) → Sales Order # → Save as PDF.
+ * Upload PDF bytes straight to S3 (memory buffer only — no local disk).
+ * Safe for server deploy. Attaches `_buffer` for HTTP response if needed.
+ */
+async function uploadPurchasePdfBuffer(
+  buffer,
+  { brand, orderId, safePo, salesOrder, stamp, source, purchaseOrder, salesOrder2Url }
+) {
+  // Clear name on S3: sales-order.pdf (or sales-order-SSH093086.pdf)
+  const soPart = String(salesOrder || '')
+    .trim()
+    .replace(/[^\w.-]+/g, '_')
+    .slice(0, 40);
+  const s3Name = soPart ? `sales-order-${soPart}.pdf` : `sales-order-${safePo || 'PO'}.pdf`;
+  const doc = {
+    type: 'pdf',
+    source: source || 'open-orders-download-s3',
+    fileName: s3Name,
+    filePath: null,
+    url: null,
+    s3Key: null,
+    relativePath: null,
+    purchaseOrder: purchaseOrder || null,
+    salesOrder: salesOrder || null,
+    brand,
+    orderId: orderId || null,
+    salesOrder2Url: salesOrder2Url || null,
+  };
+
+  if (!buffer?.length) {
+    throw new Error('Empty PDF buffer');
+  }
+  if (!orderId) {
+    console.warn('[Homelegance] skip S3 upload — no orderId');
+    doc._buffer = buffer;
+    return doc;
+  }
+
+  const uploaded = await uploadOrderDoc({
+    brand,
+    orderId,
+    docFolder: 'purchase_docs',
+    fileName: s3Name,
+    buffer,
+    contentType: 'application/pdf',
+  });
+  if (!uploaded) {
+    throw new Error('S3 upload failed (not configured?)');
+  }
+  doc.s3Key = uploaded.key;
+  doc.relativePath = uploaded.relativePath;
+  doc.url = uploaded.url;
+  doc._buffer = buffer;
+  console.log('[Homelegance] PDF buffer → S3 (no local file)', {
+    po: purchaseOrder,
+    salesOrder,
+    source: doc.source,
+    s3: doc.relativePath,
+    bytes: buffer.length,
+  });
+  return doc;
+}
+
+/**
+ * Find Open Orders row for PO# and extract Download-column salesOrder2 PDF href.
+ * Correct PDF is the Download column link (not Record Detail → Save as PDF).
+ */
+async function findOpenOrdersDownloadPdf(page, poVal) {
+  return page.evaluate((po) => {
+    const norm = (s) => String(s || '').replace(/\s+/g, '').toUpperCase();
+    const want = norm(po);
+
+    const pickUrl = (el) => {
+      if (!el) return '';
+      const direct =
+        el.getAttribute('href') ||
+        el.getAttribute('data-href') ||
+        el.getAttribute('data-url') ||
+        el.getAttribute('data-src') ||
+        '';
+      if (direct && direct !== '#' && !/^javascript:/i.test(direct)) return direct;
+      const blob = [
+        el.getAttribute('onclick') || '',
+        el.getAttribute('ng-click') || '',
+        el.outerHTML || '',
+      ].join(' ');
+      const m =
+        blob.match(/https?:\/\/[^'"\s)]*salesOrder2[^'"\s)]*/i) ||
+        blob.match(/['"]([^'"]*salesOrder2[^'"]*)['"]/i) ||
+        blob.match(/['"]([^'"]*salesOrderFormat=[^'"]*)['"]/i);
+      return m ? m[1] || m[0] : '';
+    };
+
+    const headerCells = [
+      ...document.querySelectorAll(
+        '.el-table__header-wrapper th, .el-table__header th, thead th'
+      ),
+    ];
+    let downloadIdx = -1;
+    headerCells.forEach((th, i) => {
+      const t = (th.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^download$/i.test(t) || /\bdownload\b/i.test(t)) downloadIdx = i;
+    });
+
+    const rows = [...document.querySelectorAll('.el-table__body tr, tbody tr')];
+    for (const tr of rows) {
+      const text = norm(tr.innerText || '');
+      if (!want || !text.includes(want)) continue;
+
+      const cells = [...tr.querySelectorAll('td')];
+      const downloadCell =
+        downloadIdx >= 0 && downloadIdx < cells.length ? cells[downloadIdx] : null;
+      const roots = downloadCell ? [downloadCell, tr] : [tr];
+
+      let pdfHref = '';
+      let pdfSelectorHint = '';
+
+      for (const root of roots) {
+        const nodes = [...root.querySelectorAll('a, button, i, img, span, div')];
+        for (const el of nodes) {
+          const href = pickUrl(el) || pickUrl(el.closest('a'));
+          if (/salesOrder2/i.test(href) || /salesOrderFormat=/i.test(href)) {
+            pdfHref = href;
+            pdfSelectorHint = 'salesOrder2';
+            break;
+          }
+          if (/\.pdf($|\?)/i.test(href) || /\/pdf\b/i.test(href)) {
+            pdfHref = href;
+            pdfSelectorHint = 'pdf-href';
+            break;
+          }
+        }
+        if (pdfHref) break;
+
+        const candidates = nodes.filter((el) => {
+          const blob = [
+            el.getAttribute('title') || '',
+            el.getAttribute('aria-label') || '',
+            el.getAttribute('alt') || '',
+            el.className || '',
+            el.textContent || '',
+            el.getAttribute('src') || '',
+          ].join(' ');
+          return /\bpdf\b/i.test(blob) || /icon-pdf|pdf-icon|file-pdf/i.test(blob);
+        });
+        for (const el of candidates) {
+          const href = pickUrl(el) || pickUrl(el.closest('a'));
+          if (href) {
+            pdfHref = href;
+            pdfSelectorHint = 'pdf-icon';
+            break;
+          }
+          if (!pdfHref) {
+            pdfHref = '__CLICK_PDF_ICON__';
+            pdfSelectorHint = 'pdf-icon-noclickhref';
+          }
+        }
+        if (pdfHref && pdfHref !== '__CLICK_PDF_ICON__') break;
+        if (pdfHref) break;
+      }
+
+      const soLink = [...tr.querySelectorAll('a')].find((a) =>
+        /^[A-Z]{2,}\d+/i.test((a.textContent || '').trim())
+      );
+
+      return {
+        salesOrder: soLink ? (soLink.textContent || '').trim() : null,
+        pdfHref: pdfHref || null,
+        pdfSelectorHint,
+        downloadIdx,
+        cells: cells.map((td) => (td.innerText || '').trim().slice(0, 80)),
+      };
+    }
+    return null;
+  }, poVal);
+}
+
+/**
+ * Click Download-column PDF for the PO row (salesOrder2).
+ */
+async function clickOpenOrdersDownloadPdf(page, poVal) {
+  return page.evaluate((po) => {
+    const norm = (s) => String(s || '').replace(/\s+/g, '').toUpperCase();
+    const want = norm(po);
+
+    const headerCells = [
+      ...document.querySelectorAll(
+        '.el-table__header-wrapper th, .el-table__header th, thead th'
+      ),
+    ];
+    let downloadIdx = -1;
+    headerCells.forEach((th, i) => {
+      const t = (th.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^download$/i.test(t) || /\bdownload\b/i.test(t)) downloadIdx = i;
+    });
+
+    const rows = [...document.querySelectorAll('.el-table__body tr, tbody tr')];
+    for (const tr of rows) {
+      if (!norm(tr.innerText || '').includes(want)) continue;
+      const cells = [...tr.querySelectorAll('td')];
+      const downloadCell =
+        downloadIdx >= 0 && downloadIdx < cells.length ? cells[downloadIdx] : null;
+      const roots = downloadCell ? [downloadCell, tr] : [tr];
+
+      for (const root of roots) {
+        const byHref = [...root.querySelectorAll('a[href], [href]')].find((a) => {
+          const href = a.getAttribute('href') || '';
+          return (
+            /salesOrder2/i.test(href) ||
+            /salesOrderFormat=/i.test(href) ||
+            /\.pdf($|\?)/i.test(href)
+          );
+        });
+        if (byHref) {
+          byHref.removeAttribute('target');
+          const href = byHref.getAttribute('href') || '';
+          byHref.click();
+          return { clicked: true, via: 'href', href };
+        }
+
+        const pdfEl = [...root.querySelectorAll('a, button, i, img, span')].find((el) => {
+          const blob = [
+            el.getAttribute('title') || '',
+            el.getAttribute('aria-label') || '',
+            el.className || '',
+            el.textContent || '',
+            el.getAttribute('src') || '',
+          ].join(' ');
+          return /\bpdf\b/i.test(blob) || /icon-pdf|pdf-icon|file-pdf/i.test(blob);
+        });
+        if (pdfEl) {
+          const clickable = pdfEl.closest('a, button') || pdfEl;
+          const oc = `${clickable.getAttribute('onclick') || ''} ${clickable.outerHTML || ''}`;
+          const m =
+            oc.match(/https?:\/\/[^'"\s)]*salesOrder2[^'"\s)]*/i) ||
+            oc.match(/['"]([^'"]*salesOrder2[^'"]*)['"]/i);
+          const hrefFromOnclick = m ? m[1] || m[0] : '';
+          if (hrefFromOnclick && window.__hlCapturedPdfUrl == null) {
+            window.__hlCapturedPdfUrl = hrefFromOnclick;
+          }
+          clickable.click();
+          return { clicked: true, via: 'pdf-icon', href: hrefFromOnclick || '' };
+        }
+      }
+    }
+    return { clicked: false };
+  }, poVal);
+}
+
+/**
+ * After place / on-demand: Open Orders → search PO# → click Download-column PDF (salesOrder2) → S3.
  * That PO# is how we know which row is ours.
  * Then upload to S3: order_downloads/{brand}/{orderId}/purchase_docs/{file}.pdf
  *
@@ -706,7 +985,6 @@ export async function downloadPdfViaOpenOrders(page, poNumber, opts = {}) {
       ''
   ).trim();
 
-  const dir = ensurePdfDir();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const safePo = po.replace(/[^\w.-]+/g, '_');
 
@@ -817,28 +1095,9 @@ export async function downloadPdfViaOpenOrders(page, poNumber, opts = {}) {
     }
   }
 
-  // Click Sales Order # on the row whose Purchase Order # matches our PO
-  const sales = await page.evaluate((poVal) => {
-    const norm = (s) => String(s || '').replace(/\s+/g, '').toUpperCase();
-    const want = norm(poVal);
-    const rows = [...document.querySelectorAll('.el-table__body tr')];
-    for (const tr of rows) {
-      const text = norm(tr.innerText || '');
-      if (!text.includes(want)) continue;
-      const links = [...tr.querySelectorAll('a')];
-      const so = links.find((a) => /^[A-Z]{2,}\d+/i.test((a.textContent || '').trim()));
-      const link = so || links[0];
-      if (!link) continue;
-      link.click();
-      return {
-        salesOrder: (link.textContent || '').trim(),
-        cells: [...tr.querySelectorAll('td')].map((td) => (td.innerText || '').trim()),
-      };
-    }
-    return null;
-  }, po);
-
-  if (!sales?.salesOrder) {
+  // Download column PDF (salesOrder2) — NOT Record Detail → Save as PDF
+  const rowMeta = await findOpenOrdersDownloadPdf(page, po);
+  if (!rowMeta) {
     return {
       ok: false,
       error: `No Open Orders row for Purchase Order # ${po}`,
@@ -847,147 +1106,478 @@ export async function downloadPdfViaOpenOrders(page, poNumber, opts = {}) {
       docs: [],
     };
   }
-  await page.waitForTimeout(2000);
 
-  // Wait for Record Detail + Save as PDF
-  for (let i = 0; i < 10; i++) {
-    const ready = await page.evaluate(
-      () =>
-        [...document.querySelectorAll('button, .el-button')].some((b) =>
-          /Save\s*as\s*PDF/i.test((b.textContent || '').trim())
-        ) && /Record\s*Detail/i.test(document.body.innerText || '')
-    );
-    if (ready) break;
-    await page.waitForTimeout(500);
+  const salesOrder = rowMeta.salesOrder || null;
+  if (!rowMeta.pdfHref) {
+    return {
+      ok: false,
+      error: `Download column PDF not found for Purchase Order # ${po}`,
+      searched,
+      rowReady,
+      salesOrder,
+      downloadIdx: rowMeta.downloadIdx,
+      cells: rowMeta.cells,
+      docs: [],
+    };
   }
 
-  const downloadPromise = page.waitForEvent('download', { timeout: 30000 }).catch(() => null);
-  const pdfClicked = await page.evaluate(() => {
-    const dialogs = [...document.querySelectorAll('.el-dialog__wrapper, .el-dialog, [role="dialog"]')].filter(
-      (d) => {
-        const s = window.getComputedStyle(d);
-        return s.display !== 'none' && s.visibility !== 'hidden';
-      }
-    );
-    const roots = dialogs.length ? dialogs : [document.body];
-    for (const root of roots) {
-      const btn = [...root.querySelectorAll('button, .el-button')].find((b) =>
-        /Save\s*as\s*PDF/i.test((b.textContent || '').trim())
-      );
-      if (btn) {
-        btn.click();
-        return true;
+  const docs = [];
+  const absPdfUrl = (() => {
+    const href = rowMeta.pdfHref;
+    if (!href || href === '__CLICK_PDF_ICON__') return null;
+    if (/^https?:\/\//i.test(href)) return href;
+    // Download column links usually point at erpla salesOrder2, not shopla origin
+    if (/salesOrder2|salesOrderFormat=/i.test(href) || /^\/?j\/s\//i.test(href)) {
+      try {
+        return new URL(href, 'https://erpla.homelegance.com/').toString();
+      } catch {
+        /* fall through */
       }
     }
-    return false;
+    try {
+      return new URL(href, page.url()).toString();
+    } catch {
+      return href;
+    }
+  })();
+
+  console.log('[Homelegance] Open Orders Download PDF', {
+    po,
+    salesOrder,
+    hint: rowMeta.pdfSelectorHint,
+    href: absPdfUrl || rowMeta.pdfHref,
   });
 
-  if (!pdfClicked) {
-    const fallback = await clickVisibleButton(page, ['Save as PDF'], { timeoutMs: 8000 });
-    if (!fallback) {
+  /** Resolve relative salesOrder2 URLs against erpla */
+  function resolvePdfUrl(href) {
+    if (!href || href === '__CLICK_PDF_ICON__') return null;
+    if (/^https?:\/\//i.test(href)) return href;
+    if (/salesOrder2|salesOrderFormat=/i.test(href) || /^\/?j\/s\//i.test(href)) {
+      try {
+        return new URL(href, 'https://erpla.homelegance.com/').toString();
+      } catch {
+        /* fall through */
+      }
+    }
+    try {
+      return new URL(href, page.url()).toString();
+    } catch {
+      return href;
+    }
+  }
+
+  /** Keep only real %PDF bytes. */
+  function asPdfBuffer(buf) {
+    if (!buf?.length) return null;
+    const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    if (raw.slice(0, 5).toString('latin1').startsWith('%PDF')) return raw;
+    const idx = raw.indexOf(Buffer.from('%PDF'));
+    if (idx >= 0 && idx < 2048) return raw.slice(idx);
+    return null;
+  }
+
+  /** Close every tab except Open Orders — never leave Chrome PDF viewer open. */
+  async function closeExtraTabs() {
+    for (const p of page.context().pages()) {
+      if (p !== page) await p.close().catch(() => {});
+    }
+  }
+
+  /** If Download opens HTML print report, try ERP salesOrder2 with same id. */
+  function salesOrder2CandidatesFromUrl(url) {
+    const out = [];
+    try {
+      const u = new URL(String(url).replace(/%0A/gi, '').replace(/\r?\n/g, ''));
+      const id = (u.searchParams.get('id') || '').replace(/\r?\n/g, '').trim();
+      if (!id) return out;
+      const enc = encodeURIComponent(id);
+      out.push(`https://erpla.homelegance.com/j/s/salesOrder2?id=${enc}`);
+      out.push(`https://erpla.homelegance.com/j/s/salesOrder2?salesOrderFormat=pdf&id=${enc}`);
+      out.push(`https://shopla.homelegance.com/j/s/salesOrder2?id=${enc}`);
+    } catch {
+      /* ignore */
+    }
+    return out;
+  }
+
+  /** Prefer original sales order print (no is_copy=… COPY watermark). */
+  function stripCopyParam(url) {
+    try {
+      const u = new URL(String(url).replace(/%0A/gi, '').replace(/\r?\n/g, ''));
+      u.searchParams.delete('is_copy');
+      return u.toString();
+    } catch {
+      return String(url || '');
+    }
+  }
+
+  /**
+   * Download column opens printSalesOrderReport.htm (HTML), not a binary PDF.
+   * Load that HTML in a temp tab → page.pdf of the form → close (buffer only).
+   */
+  async function renderPrintReportToPdf(url) {
+    if (!url || !/printSalesOrderReport/i.test(url)) return null;
+    const candidates = [];
+    const noCopy = stripCopyParam(url);
+    if (noCopy) candidates.push(noCopy);
+    if (url && url !== noCopy) candidates.push(String(url).replace(/%0A/gi, '').replace(/\r?\n/g, ''));
+
+    const tmp = await page.context().newPage();
+    try {
+      for (const target of candidates) {
+        console.log('[Homelegance] render print report → PDF', {
+          url: target.slice(0, 160),
+        });
+        await tmp.goto(target, { waitUntil: 'domcontentloaded', timeout: 90000 });
+        await tmp
+          .waitForFunction(
+            () => {
+              const t = (document.body?.innerText || '').replace(/\s+/g, ' ');
+              return /HOMELEGANCE|Sales\s*Order|PI\s*No|PO\s*No/i.test(t) && t.length > 200;
+            },
+            { timeout: 30000 }
+          )
+          .catch(() => {});
+        await tmp.waitForTimeout(1500);
+
+        // If page embeds a real PDF, GET those bytes instead of screenshotting the viewer
+        const embedUrl = await tmp
+          .evaluate(() => {
+            const el = document.querySelector(
+              'embed[type*="pdf"], embed[src*=".pdf"], iframe[src*=".pdf"], iframe[src*="salesOrder2"], object[data*=".pdf"]'
+            );
+            return (
+              el?.getAttribute('src') ||
+              el?.getAttribute('data') ||
+              null
+            );
+          })
+          .catch(() => null);
+        if (embedUrl) {
+          const abs = resolvePdfUrl(embedUrl);
+          const embedded = abs ? await downloadUrlToBuffer(abs, 2) : null;
+          if (embedded) {
+            console.log('[Homelegance] PDF via embed inside print report', {
+              bytes: embedded.length,
+            });
+            return embedded;
+          }
+        }
+
+        const printed = await tmp.pdf({
+          format: 'Letter',
+          printBackground: true,
+          margin: { top: '0.25in', right: '0.25in', bottom: '0.25in', left: '0.25in' },
+        });
+        if (printed?.length > 5000) {
+          console.log('[Homelegance] PDF via print-report page.pdf', {
+            bytes: printed.length,
+            noCopy: target === noCopy,
+          });
+          return Buffer.from(printed);
+        }
+      }
+    } catch (e) {
+      console.warn('[Homelegance] print-report render failed:', e.message || e);
+    } finally {
+      await tmp.close().catch(() => {});
+    }
+    return null;
+  }
+
+  /**
+   * GET url only if response is a real application/pdf.
+   * Never Chromium page.pdf / Skia (that uploaded the broken S3 file).
+   */
+  async function downloadUrlToBuffer(url, depth = 0) {
+    if (!url || depth > 3) return null;
+    const cleanUrl = String(url).replace(/%0A/gi, '').replace(/\r?\n/g, '');
+    // HTML print/report pages are not PDFs — handled by Pdf Export click path
+    if (/printSalesOrderReport|\.htm(\?|$)/i.test(cleanUrl)) return null;
+
+    const resp = await page.request.get(cleanUrl, {
+      timeout: 90000,
+      headers: {
+        Accept: 'application/pdf,application/octet-stream,*/*',
+        Referer: page.url(),
+      },
+    });
+    const status = resp.status();
+    const body = Buffer.from(await resp.body());
+    const ctype = String(resp.headers()['content-type'] || '').toLowerCase();
+    const pdf = asPdfBuffer(body);
+    console.log('[Homelegance] download GET', {
+      status,
+      ctype,
+      bytes: body.length,
+      isPdf: Boolean(pdf),
+      url: cleanUrl.slice(0, 160),
+    });
+    if (status >= 200 && status < 400 && pdf) return pdf;
+    return null;
+  }
+
+  /** Read Playwright download stream into a PDF buffer (memory only). */
+  async function readDownloadBuffer(download) {
+    const stream = await download.createReadStream();
+    if (!stream) return null;
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const raw = Buffer.concat(chunks);
+    return asPdfBuffer(raw) || raw;
+  }
+
+  /**
+   * Real Download-column flow:
+   * 1) click PDF icon → erpla salesOrder2 HTML report
+   * 2) click Pdf Export (.exportBtn / doExportSalesOrder)
+   * 3) capture SSH….pdf download bytes → S3
+   * Never Chromium page.pdf (that was the broken Skia file on S3).
+   */
+  async function clickDownloadToBuffer() {
+    let downloadBuf = null;
+    let capturedUrl = null;
+
+    const popupPromise = page.context().waitForEvent('page', { timeout: 30000 }).catch(() => null);
+    const clicked = await clickOpenOrdersDownloadPdf(page, po);
+    const popup = await popupPromise;
+
+    if (!popup) {
+      await closeExtraTabs();
+      return { buf: null, url: null, clicked: Boolean(clicked?.clicked) };
+    }
+
+    try {
+      await popup.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+      // Wait until ERP report UI is ready (export button)
+      await popup
+        .waitForSelector('.exportBtn, input.exportBtn, #spanFormat', { timeout: 30000 })
+        .catch(() => {});
+      await popup.waitForTimeout(1500);
+      capturedUrl = popup.url();
+
+      // Prefer network PDF from doExportSalesOrder + Playwright download event
+      const downloadPromise = popup
+        .waitForEvent('download', { timeout: 45000 })
+        .then((d) => readDownloadBuffer(d))
+        .catch(() => null);
+
+      const exportRespPromise = popup
+        .waitForResponse(
+          (r) => {
+            const u = r.url();
+            const ct = String(r.headers()['content-type'] || '').toLowerCase();
+            return (
+              /doExportSalesOrder|exportformat=pdf/i.test(u) ||
+              /application\/pdf/i.test(ct)
+            );
+          },
+          { timeout: 45000 }
+        )
+        .catch(() => null);
+
+      const exportClicked = await popup.evaluate(() => {
+        const btn =
+          document.querySelector('input.exportBtn, .exportBtn') ||
+          [...document.querySelectorAll('input, a, button')].find((el) =>
+            /doExportSalesOrder|Pdf\s*Export/i.test(
+              `${el.getAttribute('onclick') || ''} ${el.textContent || ''} ${el.className || ''}`
+            )
+          );
+        if (!btn) return false;
+        if (typeof window.doExportSalesOrder === 'function') {
+          window.doExportSalesOrder();
+          return 'doExportSalesOrder()';
+        }
+        btn.click();
+        return btn.className || btn.tagName;
+      });
+      console.log('[Homelegance] Pdf Export clicked', { exportClicked, url: String(capturedUrl).slice(0, 160) });
+
+      const fromDownload = await downloadPromise;
+      if (fromDownload?.length && asPdfBuffer(fromDownload)) {
+        downloadBuf = asPdfBuffer(fromDownload);
+        console.log('[Homelegance] PDF via Pdf Export download', {
+          bytes: downloadBuf.length,
+        });
+      }
+
+      if (!downloadBuf) {
+        const exportResp = await exportRespPromise;
+        if (exportResp) {
+          const body = Buffer.from(await exportResp.body().catch(() => Buffer.alloc(0)));
+          const pdf = asPdfBuffer(body);
+          if (pdf) {
+            downloadBuf = pdf;
+            capturedUrl = exportResp.url();
+            console.log('[Homelegance] PDF via doExportSalesOrder response', {
+              bytes: pdf.length,
+              url: String(capturedUrl).slice(0, 160),
+            });
+          }
+        }
+      }
+
+      // Last resort: GET export URL if we know sales order #
+      if (!downloadBuf && salesOrder) {
+        const exportUrl = `https://erpla.homelegance.com/j/s/salesOrder/doExportSalesOrder/${encodeURIComponent(
+          salesOrder
+        )}?exportformat=pdf&fileName=${encodeURIComponent(salesOrder)}`;
+        try {
+          const resp = await popup.request.get(exportUrl, {
+            timeout: 90000,
+            headers: { Accept: 'application/pdf,*/*', Referer: popup.url() },
+          });
+          const pdf = asPdfBuffer(Buffer.from(await resp.body()));
+          if (pdf) {
+            downloadBuf = pdf;
+            capturedUrl = exportUrl;
+            console.log('[Homelegance] PDF via export GET', { bytes: pdf.length });
+          }
+        } catch (e) {
+          console.warn('[Homelegance] export GET failed:', e.message || e);
+        }
+      }
+    } catch (e) {
+      console.warn('[Homelegance] popup export capture failed:', e.message || e);
+    } finally {
+      await popup.close().catch(() => {});
+      await closeExtraTabs();
+    }
+
+    if (downloadBuf?.length) {
+      return { buf: downloadBuf, url: resolvePdfUrl(capturedUrl || null), clicked: true };
+    }
+    return {
+      buf: null,
+      url: resolvePdfUrl(capturedUrl || clicked?.href || null),
+      clicked: Boolean(clicked?.clicked),
+    };
+  }
+
+  async function pushBuffer(buf, source, sourceUrl = null) {
+    const doc = await uploadPurchasePdfBuffer(buf, {
+      brand,
+      orderId,
+      safePo,
+      salesOrder,
+      stamp,
+      source,
+      purchaseOrder: po,
+      salesOrder2Url: sourceUrl || absPdfUrl || null,
+    });
+    docs.push(doc);
+    return doc;
+  }
+
+  let pdfUrl = absPdfUrl;
+  let buf = null;
+
+  // A) Have href → GET bytes only (no browser tab / no Chrome PDF viewer)
+  if (pdfUrl) {
+    try {
+      buf = await downloadUrlToBuffer(pdfUrl);
+    } catch (e) {
+      console.warn('[Homelegance] GET pdf failed:', e.message || e);
+    }
+  }
+
+  // B) No href or GET failed → click Download column → download/buffer
+  if (!buf) {
+    const clicked = await clickDownloadToBuffer();
+    if (clicked.url) pdfUrl = clicked.url;
+    if (clicked.buf) buf = clicked.buf;
+    if (!clicked.clicked && !buf) {
+      await closeExtraTabs();
       return {
         ok: false,
-        error: 'Save as PDF not found in Record Detail',
-        salesOrder: sales.salesOrder,
+        error: `Could not click Download PDF for Purchase Order # ${po}`,
+        searched,
+        salesOrder,
         docs: [],
       };
     }
   }
 
-  const docs = [];
-  try {
-    const download = await downloadPromise;
-    if (download) {
-      const suggested = download.suggestedFilename?.() || `${safePo}-${stamp}.pdf`;
-      const localName = suggested.endsWith('.pdf') ? suggested : `${suggested}.pdf`;
-      const filePath = path.join(dir, localName);
-      await download.saveAs(filePath);
+  await closeExtraTabs();
 
-      const doc = {
-        type: 'pdf',
-        source: 'open-orders-save-as-pdf',
-        fileName: path.basename(filePath),
-        filePath,
-        url: null,
-        s3Key: null,
-        relativePath: null,
-        purchaseOrder: po,
-        salesOrder: sales.salesOrder,
-        brand,
-        orderId: orderId || null,
-      };
-
-      // S3: order_downloads/{brand}/{orderId}/purchase_docs/{file}
-      if (orderId) {
-        try {
-          const s3Name = `${safePo}-${sales.salesOrder || 'SO'}-${stamp}.pdf`;
-          const uploaded = await uploadOrderDoc({
-            brand,
-            orderId,
-            docFolder: 'purchase_docs',
-            fileName: s3Name,
-            filePath,
-            contentType: 'application/pdf',
-          });
-          if (uploaded) {
-            doc.fileName = s3Name;
-            doc.s3Key = uploaded.key;
-            doc.relativePath = uploaded.relativePath;
-            doc.url = uploaded.url;
-          }
-        } catch (s3Err) {
-          console.warn('[Homelegance] S3 purchase_docs upload failed:', s3Err.message || s3Err);
-        }
-      } else {
-        console.warn('[Homelegance] skip S3 upload — no orderId');
-      }
-
-      docs.push(doc);
-      console.log('[Homelegance step4] PDF via Open Orders', {
-        po,
-        salesOrder: sales.salesOrder,
-        filePath,
-        s3: doc.relativePath || null,
-      });
-    }
-  } catch (e) {
-    console.log('[Homelegance step4] Save as PDF download failed:', e.message || e);
+  if (!pdfUrl && !buf) {
+    return {
+      ok: false,
+      error: `No salesOrder2 URL for Purchase Order # ${po}`,
+      searched,
+      salesOrder,
+      docs: [],
+    };
   }
 
-  // Close Record Detail
-  await page.evaluate(() => {
-    const dialogs = [...document.querySelectorAll('.el-dialog__wrapper')].filter((d) => {
-      const s = window.getComputedStyle(d);
-      return s.display !== 'none' && /Record\s*Detail/i.test(d.innerText || '');
-    });
-    for (const d of dialogs) {
-      const close = [...d.querySelectorAll('button')].find((b) =>
-        /^Close$/i.test((b.textContent || '').trim())
-      );
-      close?.click();
-      d.querySelector('.el-dialog__headerbtn')?.click();
+  // C) memory buffer → S3 only (no local disk — server-safe)
+  if (buf) {
+    try {
+      await pushBuffer(buf, 'open-orders-download-salesOrder2', pdfUrl);
+    } catch (e) {
+      console.warn('[Homelegance] S3 upload failed:', e.message || e);
     }
-  });
-  await page.waitForTimeout(500);
+  }
+
+  await closeExtraTabs();
 
   return {
     ok: docs.length > 0,
     searched,
-    salesOrder: sales.salesOrder,
+    salesOrder,
     purchaseOrder: po,
+    salesOrder2Url: pdfUrl,
     docs,
-    error: docs.length ? null : 'PDF download did not start after Save as PDF',
+    error: docs.length
+      ? null
+      : 'Download did not return a PDF buffer — check Download link / session',
   };
+}
+
+/** Read Playwright download into memory (no disk). */
+async function downloadEventToBuffer(download) {
+  const stream = await download.createReadStream();
+  if (!stream) return null;
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
 }
 
 /**
  * Fallback: PDF buttons/links on the confirm page itself.
+ * Buffer only — never write local files (server-safe).
  */
-async function captureOrderPdf(page, { orderNo, downloadPromise = null } = {}) {
+async function captureOrderPdf(page, { orderNo, downloadPromise = null, orderId = null, brand = 'Homelegance' } = {}) {
   const docs = [];
-  const dir = ensurePdfDir();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const base = String(orderNo || 'HL').replace(/[^\w.-]+/g, '_');
+
+  async function pushDownloadBuf(buf, source) {
+    if (!buf?.length) return;
+    if (orderId) {
+      const doc = await uploadPurchasePdfBuffer(buf, {
+        brand,
+        orderId,
+        safePo: base,
+        salesOrder: null,
+        stamp,
+        source,
+        purchaseOrder: orderNo || null,
+        salesOrder2Url: null,
+      });
+      docs.push(doc);
+      return;
+    }
+    docs.push({
+      type: 'pdf',
+      source,
+      fileName: `${base}-${stamp}.pdf`,
+      filePath: null,
+      url: null,
+      _buffer: buf,
+    });
+  }
 
   // 1) Playwright download event (started before Confirm click)
   if (downloadPromise) {
@@ -996,17 +1586,9 @@ async function captureOrderPdf(page, { orderNo, downloadPromise = null } = {}) {
         downloadPromise,
         new Promise((_, rej) => setTimeout(() => rej(new Error('download timeout')), 20000)),
       ]);
-      const suggested = download.suggestedFilename?.() || `${base}-${stamp}.pdf`;
-      const filePath = path.join(dir, suggested.endsWith('.pdf') ? suggested : `${suggested}.pdf`);
-      await download.saveAs(filePath);
-      docs.push({
-        type: 'pdf',
-        source: 'download',
-        fileName: path.basename(filePath),
-        filePath,
-        url: null,
-      });
-      console.log('[Homelegance step4] PDF downloaded', filePath);
+      const buf = await downloadEventToBuffer(download);
+      await pushDownloadBuf(buf, 'download');
+      console.log('[Homelegance step4] PDF download → buffer', { bytes: buf?.length || 0 });
     } catch (e) {
       console.log('[Homelegance step4] no download event:', e.message || e);
     }
@@ -1031,16 +1613,8 @@ async function captureOrderPdf(page, { orderNo, downloadPromise = null } = {}) {
     if (pdfClick) {
       try {
         const download = await page.waitForEvent('download', { timeout: 15000 });
-        const suggested = download.suggestedFilename?.() || `${base}-${stamp}.pdf`;
-        const filePath = path.join(dir, suggested.endsWith('.pdf') ? suggested : `${suggested}.pdf`);
-        await download.saveAs(filePath);
-        docs.push({
-          type: 'pdf',
-          source: 'button:' + pdfClick,
-          fileName: path.basename(filePath),
-          filePath,
-          url: null,
-        });
+        const buf = await downloadEventToBuffer(download);
+        await pushDownloadBuf(buf, 'button:' + pdfClick);
       } catch {
         /* may have opened a tab instead */
       }
@@ -1313,7 +1887,11 @@ export async function runStep4Checkout(opts = {}) {
 
     // Fallback if Open Orders path missed the file
     if (!pdfDocs.length) {
-      const fallback = await captureOrderPdf(page, { orderNo: poForPdf });
+      const fallback = await captureOrderPdf(page, {
+        orderNo: poForPdf,
+        orderId: orderIdForPdf,
+        brand: 'Homelegance',
+      });
       pdfDocs = fallback;
       stepsLog.push({ pdfFallback: fallback.length });
     }
@@ -1366,8 +1944,8 @@ export async function runStep4Checkout(opts = {}) {
 }
 
 /**
- * Standalone: login → Open Orders → search Purchase Order # → Save as PDF.
- * Used by the UI "Download sales / purchase order PDF" button.
+ * Standalone: login → Open Orders → search Purchase Order # → Download column PDF (salesOrder2) → S3.
+ * Used by the UI "Download brand PO PDF" button.
  */
 export async function runFetchSalesOrderPdf(opts = {}) {
   const orderJson = opts.orderJson || {};
@@ -1376,7 +1954,7 @@ export async function runFetchSalesOrderPdf(opts = {}) {
   const orderId = String(
     opts.orderId || orderJson?.orderNo || orderJson?.order_no || ''
   ).trim();
-  const po = String(opts.purchaseOrder || buildPoNumber(orderJson, marketplace)).trim();
+  const po = resolvePurchaseOrder(orderJson, marketplace, opts.purchaseOrder);
 
   const result = {
     success: false,

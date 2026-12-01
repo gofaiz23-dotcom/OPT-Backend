@@ -5,7 +5,7 @@ import { closeBrowserSession, runStep1Login } from '../../services/homelegance/s
 import { runStep2SearchProduct } from '../../services/homelegance/step_2_search_product.service.js';
 import { runStep3AddToCart } from '../../services/homelegance/step_3_add_to_cart.service.js';
 import {
-  buildPoNumber,
+  resolvePurchaseOrder,
   resolveHomelegancePdfFile,
   runFetchSalesOrderPdf,
   runStep4Checkout,
@@ -354,6 +354,22 @@ export async function addToCart(req, res) {
   }
 }
 
+function serializeCartRow(data) {
+  return {
+    orderId: data.orderId,
+    brand: data.brand,
+    marketplace: data.marketplace,
+    addedToCart: data.addedToCart,
+    status: data.status,
+    cartItems: data.cartItems,
+    errorMessage: data.errorMessage,
+    listingJson: data.listingJson,
+    orderJson: data.orderJson,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
 export async function getCartStatus(req, res) {
   try {
     const { orderId } = req.params;
@@ -367,25 +383,49 @@ export async function getCartStatus(req, res) {
     }
     return res.json({
       success: true,
-      data: {
-        orderId: data.orderId,
-        brand: data.brand,
-        marketplace: data.marketplace,
-        addedToCart: data.addedToCart,
-        status: data.status,
-        cartItems: data.cartItems,
-        errorMessage: data.errorMessage,
-        listingJson: data.listingJson,
-        orderJson: data.orderJson,
-        createdAt: data.createdAt,
-        updatedAt: data.updatedAt,
-      },
+      data: serializeCartRow(data),
     });
   } catch (error) {
     return res.status(error.status || 500).json({
       success: false,
       error: error.message || 'Failed to get cart status',
       code: error.code || 'GET_CART_ERROR',
+    });
+  }
+}
+
+/** POST /api/homelegance/add-to-cart/bulk — cart rows by orderIds (queue Docs/JSON). */
+export async function getCartBulk(req, res) {
+  try {
+    const orderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const rows = await AddToCartOrderModel.findByOrderIds(orderIds);
+    const byOrderId = {};
+    for (const row of rows) {
+      const oj = row.orderJson && typeof row.orderJson === 'object' ? row.orderJson : {};
+      // Strip heavy listing dump — keep only homeleganceOrder for Docs/JSON
+      byOrderId[row.orderId] = {
+        orderId: row.orderId,
+        brand: row.brand,
+        marketplace: row.marketplace,
+        addedToCart: row.addedToCart,
+        status: row.status,
+        errorMessage: row.errorMessage,
+        orderJson: {
+          orderNo: oj.orderNo || oj.order_no || row.orderId,
+          homeleganceOrder: oj.homeleganceOrder || null,
+          addToCart: oj.addToCart || null,
+        },
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+    }
+    return res.json({ success: true, data: byOrderId });
+  } catch (error) {
+    console.error('[Cart] bulk error:', error);
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to bulk get cart orders',
+      code: error.code || 'CART_BULK_ERROR',
     });
   }
 }
@@ -409,19 +449,7 @@ export async function listCartOrders(req, res) {
     return res.json({
       success: true,
       total,
-      data: rows.map((r) => ({
-        orderId: r.orderId,
-        brand: r.brand,
-        marketplace: r.marketplace,
-        addedToCart: r.addedToCart,
-        status: r.status,
-        cartItems: r.cartItems,
-        errorMessage: r.errorMessage,
-        listingJson: r.listingJson,
-        orderJson: r.orderJson,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-      })),
+      data: rows.map((r) => serializeCartRow(r)),
     });
   } catch (error) {
     return res.status(error.status || 500).json({
@@ -452,21 +480,33 @@ export async function fetchOrderPdf(req, res) {
         : { orderNo: orderId };
     if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
 
-    const purchaseOrder =
-      String(body.purchaseOrder || body.po || '').trim() ||
-      buildPoNumber(orderJson, marketplace);
-
-    // Ensure row exists without wiping placed/cart status
-    let row = await AddToCartOrderModel.findByOrderId(orderId);
-    if (!row) {
-      row = await AddToCartOrderModel.upsertPending({
-        orderId,
-        brand,
-        marketplace,
-        listingJson: body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : {},
-        orderJson,
-      });
+    // Ensure row exists — if DB tunnel is down, still fetch PDF using request body
+    let row = null;
+    try {
+      row = await AddToCartOrderModel.findByOrderId(orderId);
+      if (!row) {
+        row = await AddToCartOrderModel.upsertPending({
+          orderId,
+          brand,
+          marketplace,
+          listingJson:
+            body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : {},
+          orderJson,
+        });
+      }
+    } catch (dbErr) {
+      console.warn(
+        '[Homelegance] DB unavailable for fetch-pdf — continuing with body orderJson:',
+        dbErr?.message || dbErr
+      );
     }
+
+    // Use the PO we typed at place-order (e.g. NG-CS697262442), not a rebuilt month prefix
+    const purchaseOrder = resolvePurchaseOrder(
+      (row && row.orderJson) || orderJson,
+      (row && row.marketplace) || marketplace,
+      body.purchaseOrder || body.po
+    );
 
     if (runningJobs.has(orderId)) {
       return res.status(409).json({
@@ -482,8 +522,8 @@ export async function fetchOrderPdf(req, res) {
       fetchResult = await runFetchSalesOrderPdf({
         orderId,
         brand: brand || 'Homelegance',
-        orderJson: row.orderJson || orderJson,
-        marketplace: row.marketplace || marketplace,
+        orderJson: (row && row.orderJson) || orderJson,
+        marketplace: (row && row.marketplace) || marketplace,
         purchaseOrder,
       });
     } finally {
@@ -500,10 +540,19 @@ export async function fetchOrderPdf(req, res) {
       });
     }
 
-    const pdfDocs = fetchResult.pdfDocs;
-    const prevHl = (row.orderJson && row.orderJson.homeleganceOrder) || {};
+    const pdfDocsRaw = fetchResult.pdfDocs || [];
+    const responseBuffer = pdfDocsRaw[0]?._buffer || null;
+    // Never persist local paths / buffers in DB — S3 URL only
+    const pdfDocs = pdfDocsRaw.map((d) => {
+      const { _buffer, filePath, ...rest } = d || {};
+      return { ...rest, filePath: null };
+    });
+    const baseOrderJson =
+      (row && row.orderJson && typeof row.orderJson === 'object' ? row.orderJson : null) ||
+      orderJson;
+    const prevHl = (baseOrderJson && baseOrderJson.homeleganceOrder) || {};
     const nextOrderJson = {
-      ...(row.orderJson && typeof row.orderJson === 'object' ? row.orderJson : orderJson),
+      ...baseOrderJson,
       homeleganceOrder: {
         ...prevHl,
         purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
@@ -514,34 +563,34 @@ export async function fetchOrderPdf(req, res) {
       },
     };
 
-    await AddToCartOrderModel.markResult(orderId, {
-      cartItems: row.cartItems || [],
-      addedToCart: row.addedToCart,
-      status: row.status || 'pending',
-      errorMessage: row.errorMessage || null,
-      orderJson: nextOrderJson,
-    });
-
-    const fileName = pdfDocs[0].fileName || path.basename(pdfDocs[0].filePath || '');
-    const full = resolveHomelegancePdfFile(fileName);
-    if (!full) {
-      return res.status(404).json({
-        success: false,
-        error: 'PDF fetched but file missing on disk',
-        code: 'PDF_FILE_MISSING',
-        fileName,
-        purchaseOrder: fetchResult.purchaseOrder,
-        salesOrder: fetchResult.salesOrder,
+    try {
+      await AddToCartOrderModel.markResult(orderId, {
+        cartItems: (row && row.cartItems) || [],
+        addedToCart: (row && row.addedToCart) || false,
+        status: (row && row.status) || 'pending',
+        errorMessage: (row && row.errorMessage) || null,
+        orderJson: nextOrderJson,
       });
+    } catch (dbSaveErr) {
+      console.warn(
+        '[Homelegance] PDF uploaded but DB save failed:',
+        dbSaveErr?.message || dbSaveErr
+      );
     }
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(full)}"`);
-    res.setHeader('X-Homelegance-Purchase-Order', fetchResult.purchaseOrder || purchaseOrder);
-    if (fetchResult.salesOrder) {
-      res.setHeader('X-Homelegance-Sales-Order', fetchResult.salesOrder);
-    }
-    return res.sendFile(full);
+    const fileName = pdfDocs[0]?.fileName || `${orderId}-homelegance.pdf`;
+    const s3Url = pdfDocs[0]?.url || null;
+    // JSON only — never Content-Disposition/attachment (that triggers browser Save As)
+    return res.json({
+      success: true,
+      fileName,
+      url: s3Url,
+      relativePath: pdfDocs[0]?.relativePath || null,
+      s3Key: pdfDocs[0]?.s3Key || null,
+      purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
+      salesOrder: fetchResult.salesOrder || null,
+      bytes: responseBuffer?.length || null,
+    });
   } catch (error) {
     console.error('[Homelegance] fetchOrderPdf error:', error);
     return res.status(error.status || 500).json({
@@ -587,13 +636,19 @@ export async function downloadOrderPdf(req, res) {
       });
     }
 
-    const fileName = chosen.fileName || path.basename(chosen.filePath || '');
-    const full = resolveHomelegancePdfFile(fileName) || (chosen.filePath && resolveHomelegancePdfFile(path.basename(chosen.filePath)));
+    const fileName = chosen.fileName || `${orderId}-homelegance.pdf`;
+    if (chosen.url) {
+      res.setHeader('X-Homelegance-S3-Url', chosen.url);
+      return res.redirect(chosen.url);
+    }
 
+    const full =
+      resolveHomelegancePdfFile(fileName) ||
+      (chosen.filePath && resolveHomelegancePdfFile(path.basename(chosen.filePath)));
     if (!full) {
       return res.status(404).json({
         success: false,
-        error: 'PDF file missing on server',
+        error: 'PDF not on S3 and not on disk',
         code: 'PDF_FILE_MISSING',
         fileName,
       });

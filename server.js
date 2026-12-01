@@ -33,15 +33,24 @@ async function startServer() {
            EXISTS (
              SELECT 1 FROM information_schema.tables
              WHERE table_schema = 'public' AND table_name = 'AddToCartOrder'
-           ) AS has_add_to_cart_order
+           ) AS has_add_to_cart_order,
+           EXISTS (
+             SELECT 1 FROM information_schema.tables
+             WHERE table_schema = 'public' AND table_name = 'Status'
+           ) AS has_status
   `;
   const info = Array.isArray(dbInfo) ? dbInfo[0] : dbInfo;
   console.log(
-    `[opt_backend] Giga DB=${info?.db} AddToCartOrder=${info?.has_add_to_cart_order ? 'yes' : 'MISSING'}`
+    `[opt_backend] Giga DB=${info?.db} AddToCartOrder=${info?.has_add_to_cart_order ? 'yes' : 'MISSING'} Status=${info?.has_status ? 'yes' : 'MISSING'}`
   );
   if (!info?.has_add_to_cart_order) {
     throw new Error(
       'AddToCartOrder table missing on Giga DB. Run: node scripts/create_add_to_cart_order_giga.js'
+    );
+  }
+  if (!info?.has_status) {
+    console.warn(
+      '[opt_backend] Status table missing — run: node scripts/create_status_table_giga.js'
     );
   }
 

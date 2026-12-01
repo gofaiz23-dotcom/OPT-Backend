@@ -107,7 +107,9 @@ export async function runStep1Login(opts = {}) {
   try {
     const launchOpts = getChromiumLaunchOptions();
     const browser = await chromium.launch(launchOpts);
-    const context = await browser.newContext();
+    const context = await browser.newContext({
+      acceptDownloads: true,
+    });
     const page = await context.newPage();
 
     session.browser = browser;

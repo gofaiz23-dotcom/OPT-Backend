@@ -1,5 +1,5 @@
 /**
- * Demo: login → Open Orders → search Purchase Order # → Save as PDF
+ * Demo: login → Open Orders → search Purchase Order # → Download column PDF (salesOrder2)
  * Usage: node scripts/demo_fetch_po_pdf.js NG-CA695829585
  */
 import 'dotenv/config';
@@ -8,7 +8,7 @@ import { runFetchSalesOrderPdf } from '../src/services/homelegance/step_4_checko
 const po = String(process.argv[2] || 'NG-CA695829585').trim();
 
 console.log('[demo] Fetching PDF for Purchase Order #', po);
-console.log('[demo] Browser should open (HEADLESS=false) — watch login → Open Orders → Search → Sales Order → Save as PDF');
+console.log('[demo] Browser should open (HEADLESS=false) — login → Open Orders → Search → Download column PDF');
 
 const result = await runFetchSalesOrderPdf({
   purchaseOrder: po,

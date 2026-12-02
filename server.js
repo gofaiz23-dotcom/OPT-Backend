@@ -1,7 +1,7 @@
 import './src/config/loadEnv.js';
 import app from './app.js';
 import prisma, { disconnect, healthCheck } from './src/config/database.js';
-import { disconnectNodeDb } from './src/config/nodeDatabase.js';
+import { disconnectNodeDb, healthCheckNodeDb } from './src/config/nodeDatabase.js';
 import { getS3StartupInfo } from './src/utils/homelegance/s3Storage.js';
 
 const PORT = process.env.PORT || 8002;
@@ -59,16 +59,24 @@ async function startServer() {
     );
   }
 
+  const nodeHealth = await healthCheckNodeDb();
   const s3 = getS3StartupInfo();
   const env = envName();
-  const dbName = info?.db || 'unknown';
-  const dbHost = safeDbHost(process.env.DATABASE_URL);
+  const gigaDb = info?.db || 'unknown';
+  const gigaHost = safeDbHost(process.env.DATABASE_URL);
+  const nodeDb = nodeHealth.db || 'unknown';
+  const nodeHost = safeDbHost(nodeHealth.url);
+  const nodeLine =
+    nodeHealth.status === 'connected'
+      ? `connected  db=${nodeDb}  host=${nodeHost}${nodeHealth.configured ? '' : '  (fallback DATABASE_URL)'}`
+      : `failed  host=${nodeHost}  ${nodeHealth.error || ''}`.trim();
 
   app.listen(PORT, () => {
     console.log('');
     console.log('=== opt_backend ===');
     console.log(`env        : ${env}`);
-    console.log(`database   : connected  db=${dbName}  host=${dbHost}`);
+    console.log(`giga db    : connected  db=${gigaDb}  host=${gigaHost}`);
+    console.log(`node db    : ${nodeLine}`);
     console.log(`port       : ${PORT}`);
     console.log(
       s3.connected

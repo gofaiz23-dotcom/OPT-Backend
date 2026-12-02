@@ -23,7 +23,7 @@ import {
   getBrowserSession,
   runStep1Login,
 } from './step_1_login.service.js';
-import { uploadOrderDoc } from '../s3_storage.service.js';
+import { uploadOrderDoc } from '../../utils/homelegance/s3Storage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PDF_DIR = path.resolve(__dirname, '../../../downloads/homelegance-pdfs');

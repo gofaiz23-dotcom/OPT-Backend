@@ -1,4 +1,3 @@
-import path from 'path';
 import AddToCartOrderModel from '../../models/homelegance/addToCartOrder.model.js';
 import { mergeCartIntoOrderJson } from '../../utils/homelegance/mergeCartIntoOrderJson.js';
 import { closeBrowserSession, runStep1Login } from '../../services/homelegance/step_1_login.service.js';
@@ -6,18 +5,12 @@ import { runStep2SearchProduct } from '../../services/homelegance/step_2_search_
 import { runStep3AddToCart } from '../../services/homelegance/step_3_add_to_cart.service.js';
 import {
   resolvePurchaseOrder,
-  resolveHomelegancePdfFile,
   runFetchSalesOrderPdf,
   runStep4Checkout,
 } from '../../services/homelegance/step_4_checkout.service.js';
-import {
-  ensureStatusRun,
-  markFailed,
-  setStep,
-} from '../../services/automate/statusSteps.service.js';
 
 const runningJobs = new Set();
-/** orderId → { dryRun, action } */
+/** orderId → { dryRun, action, stopBeforeConfirm, listingJson, orderJson, brand, marketplace } */
 const jobOptions = new Map();
 
 function validatePayload(body) {
@@ -42,6 +35,26 @@ function validatePayload(body) {
 
 function resolveAction(raw) {
   return String(raw || '').trim() === 'place_order' ? 'place_order' : 'add_to_cart';
+}
+
+function actionBlobFromResult(result) {
+  return {
+    success: Boolean(result.success),
+    action: result.action || null,
+    dryRun: Boolean(result.dryRun),
+    status: result.status || null,
+    errorMessage: result.errorMessage || null,
+    cartItems: result.cartItems || [],
+    steps: result.steps || [],
+    checkout: result.checkout || null,
+    orderNo:
+      result.orderJson?.orderNo ||
+      result.orderJson?.order_no ||
+      null,
+    addToCart: result.orderJson?.addToCart || null,
+    homeleganceOrder: result.orderJson?.homeleganceOrder || null,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 function finalize(payload) {
@@ -106,7 +119,6 @@ async function runSteps(opts = {}) {
     `[Homelegance] step2 products=${step2.products?.length || 0} success=${step2.success} error=${step2.error || '-'}`
   );
 
-  // Batch Input needs model# + qty (subUrl optional)
   const foundProducts = (step2.products || []).filter((p) => p.status === 'found' && p.subSku);
   if (!step2.products?.length || !foundProducts.length) {
     if (!dryRun) await closeBrowserSession();
@@ -156,7 +168,6 @@ async function runSteps(opts = {}) {
     });
   }
 
-  // Rehearsal: leave browser open so you can inspect the Confirm Order page
   if (!dryRun && !stopBeforeConfirm) {
     await closeBrowserSession();
   } else if (!dryRun && stopBeforeConfirm) {
@@ -182,7 +193,6 @@ async function runSteps(opts = {}) {
   } else if (allAdded && !doCheckout) {
     status = 'cart_ready';
   } else if (allAdded && doCheckout && !step4?.success) {
-    // Cart ok but checkout failed — keep cart_ready so UI still shows In cart
     status = 'cart_ready';
   } else if (cartItems.some((i) => i.qtyAdded > 0)) {
     status = 'partial';
@@ -206,58 +216,63 @@ async function runSteps(opts = {}) {
   });
 }
 
-async function syncStatusForCartJob({ orderId, row, action, result, statusRun }) {
-  if (!statusRun?.id) return;
-  const runId = statusRun.id;
-  try {
-    const okCart =
-      result.status === 'cart_ready' ||
-      result.status === 'order_placed' ||
-      result.status === 'rehearsal_ok' ||
-      result.status === 'dry_run_ok' ||
-      result.addedToCart;
+async function persistJobResult(orderId, action, result) {
+  const blob = actionBlobFromResult(result);
+  const denorm = AddToCartOrderModel.extractDenormFromOrderJson(result.orderJson);
 
-    if (okCart) {
-      await setStep(runId, 'addToCart', 'success');
-    } else if (result.status === 'partial') {
-      await setStep(runId, 'addToCart', 'failed', {
-        errorStep: 'addToCart',
-        errorMessage: result.errorMessage || 'Partial cart',
-        success: false,
-      });
-    } else {
-      await markFailed(runId, 'addToCart', result.errorMessage || 'Add to cart failed');
-      return;
-    }
+  if (action === 'place_order') {
+    const placeOk = result.status === 'order_placed' || result.status === 'rehearsal_ok';
+    const cartOk = Boolean(result.addedToCart) || placeOk;
+    const placeFailed = !placeOk;
 
-    if (action !== 'place_order') return;
-
-    if (result.status === 'order_placed' || result.status === 'rehearsal_ok') {
-      await setStep(runId, 'placeOrder', 'success', {
-        errorStep: null,
+    // Mid-fail: cart may have succeeded while checkout failed — keep both.
+    if (cartOk) {
+      await AddToCartOrderModel.markActionResult(orderId, {
+        action: 'add_to_cart',
+        status: 'success',
         errorMessage: null,
-        success: null,
+        json: {
+          success: true,
+          action: 'add_to_cart',
+          cartItems: result.cartItems || [],
+          addToCart: result.orderJson?.addToCart || null,
+          steps: (result.steps || []).filter((s) => Number(s?.step) <= 3),
+          updatedAt: new Date().toISOString(),
+        },
+        denorm,
       });
-      const pdfDocs =
-        result.checkout?.pdfDocs ||
-        result.orderJson?.homeleganceOrder?.pdfDocs ||
-        [];
-      if (Array.isArray(pdfDocs) && pdfDocs.length > 0) {
-        await setStep(runId, 'downloadPurchaseOrderDoc', 'success');
-      }
     } else {
-      await markFailed(
-        runId,
-        'placeOrder',
-        result.errorMessage || 'Place order / payment failed'
-      );
+      await AddToCartOrderModel.markActionResult(orderId, {
+        action: 'add_to_cart',
+        status: 'failed',
+        errorMessage: result.errorMessage || 'Add to cart failed during place_order',
+        json: blob,
+        denorm,
+      });
     }
-  } catch (e) {
-    console.warn(
-      `[Homelegance] Status sync failed orderId=${orderId}:`,
-      e?.message || e
-    );
+
+    await AddToCartOrderModel.markActionResult(orderId, {
+      action: 'place_order',
+      status: placeOk ? 'success' : 'failed',
+      errorMessage: placeFailed ? result.errorMessage || 'Place order failed' : null,
+      json: blob,
+      denorm,
+    });
+    return;
   }
+
+  const cartOk =
+    result.status === 'cart_ready' ||
+    result.status === 'dry_run_ok' ||
+    (result.addedToCart && result.status !== 'failed' && result.status !== 'partial');
+
+  await AddToCartOrderModel.markActionResult(orderId, {
+    action: 'add_to_cart',
+    status: cartOk ? 'success' : 'failed',
+    errorMessage: cartOk ? null : result.errorMessage || 'Add to cart failed',
+    json: blob,
+    denorm,
+  });
 }
 
 async function processJob(orderId) {
@@ -272,194 +287,177 @@ async function processJob(orderId) {
   const dryRun = Boolean(opts.dryRun);
   const action = resolveAction(opts.action);
   const stopBeforeConfirm = Boolean(opts.stopBeforeConfirm);
-  let statusRun = null;
 
   try {
     const row = await AddToCartOrderModel.findByOrderId(orderId);
     if (!row) return;
 
-    await AddToCartOrderModel.markAdding(orderId);
-
-    try {
-      statusRun = await ensureStatusRun({
-        orderId,
-        brand: row.brand,
-        marketplace: row.marketplace,
+    const listingJson = opts.listingJson;
+    const orderJson = opts.orderJson;
+    if (!listingJson || !orderJson) {
+      await AddToCartOrderModel.markActionResult(orderId, {
+        action,
+        status: 'failed',
+        errorMessage: 'Missing listingJson/orderJson in job options (pass on each request)',
+        json: { success: false, error: 'missing_request_payload' },
       });
-      await setStep(statusRun.id, 'addToCart', 'running');
-      if (action === 'place_order') {
-        await setStep(statusRun.id, 'placeOrder', 'pending');
-      }
-    } catch (statusErr) {
-      console.warn(
-        `[Homelegance] could not open Status run for ${orderId}:`,
-        statusErr?.message || statusErr
-      );
+      return;
     }
 
+    await AddToCartOrderModel.markActionRunning(orderId, action);
+
     const result = await runSteps({
-      orderJson: row.orderJson,
-      listingJson: row.listingJson,
-      brand: row.brand,
+      orderJson,
+      listingJson,
+      brand: opts.brand || row.brand,
+      marketplace: opts.marketplace || row.marketplace,
       dryRun,
       action,
       stopBeforeConfirm,
     });
 
-    await AddToCartOrderModel.markResult(orderId, {
-      cartItems: result.cartItems,
-      orderJson: result.orderJson,
-      addedToCart: result.addedToCart,
-      status: result.status,
-      errorMessage: result.errorMessage,
-    });
-
-    await syncStatusForCartJob({ orderId, row, action, result, statusRun });
+    await persistJobResult(orderId, action, result);
   } catch (error) {
     console.error(`[Homelegance] job failed orderId=${orderId}:`, error);
     try {
-      await AddToCartOrderModel.markResult(orderId, {
-        cartItems: [],
-        addedToCart: false,
+      await AddToCartOrderModel.markActionResult(orderId, {
+        action,
         status: 'failed',
         errorMessage: error.message || String(error),
+        json: {
+          success: false,
+          action,
+          errorMessage: error.message || String(error),
+          updatedAt: new Date().toISOString(),
+        },
       });
     } catch (e) {
       console.error(`[Homelegance] failed to persist error for ${orderId}:`, e);
-    }
-    if (statusRun?.id) {
-      try {
-        await markFailed(
-          statusRun.id,
-          action === 'place_order' ? 'placeOrder' : 'addToCart',
-          error.message || String(error)
-        );
-      } catch {
-        /* ignore */
-      }
     }
   } finally {
     runningJobs.delete(orderId);
   }
 }
 
-export async function addToCart(req, res) {
-  try {
-    const body = req.body || {};
-    const errors = validatePayload(body);
-    if (errors.length) {
-      return res.status(400).json({
-        success: false,
-        error: errors.join('; '),
-        code: 'VALIDATION_ERROR',
-      });
-    }
-
-    const orderId = String(body.orderId).trim();
-    const existing = await AddToCartOrderModel.findByOrderId(orderId);
-
-    const actionPeek = resolveAction(body.action);
-
-    if (existing?.status === 'order_placed' && !body.force) {
-      return res.status(200).json({
-        success: true,
-        queued: false,
-        message: 'Homelegance order already placed. Pass force=true to re-run.',
-        data: existing,
-      });
-    }
-
-    if (
-      existing?.addedToCart === true &&
-      existing.status === 'cart_ready' &&
-      actionPeek === 'add_to_cart' &&
-      !body.force
-    ) {
-      return res.status(200).json({
-        success: true,
-        queued: false,
-        message: 'Already added to cart. Pass force=true to re-run, or action=place_order to checkout.',
-        data: existing,
-      });
-    }
-
-    if (runningJobs.has(orderId) || existing?.status === 'adding') {
-      return res.status(200).json({
-        success: true,
-        queued: false,
-        message: 'Add-to-cart already in progress',
-        data: existing,
-      });
-    }
-
-    // rehearsal / stopBeforeConfirm ⇒ live browser, stop before Confirm Order
-    const stopBeforeConfirm =
-      body.stopBeforeConfirm === true ||
-      body.stopBeforeConfirm === 'true' ||
-      body.rehearsal === true ||
-      body.rehearsal === 'true';
-    let dryRun = body.dryRun === false || body.dryRun === 'false' ? false : true;
-    if (stopBeforeConfirm) dryRun = false; // must open browser to rehearse
-    const action = stopBeforeConfirm ? 'place_order' : actionPeek;
-
-    const row = await AddToCartOrderModel.upsertPending({
-      orderId,
-      brand: String(body.brand).trim(),
-      marketplace: String(body.marketplace).trim(),
-      listingJson: body.listingJson,
-      orderJson: body.orderJson,
-    });
-
-    jobOptions.set(orderId, { dryRun, action, stopBeforeConfirm });
-
-    setImmediate(() => {
-      processJob(orderId).catch((e) =>
-        console.error(`[Homelegance] unhandled job error ${orderId}:`, e)
-      );
-    });
-
-    const actionLabel = stopBeforeConfirm
-      ? 'Rehearsal (browser open — stop before Confirm Order)'
-      : action === 'place_order'
-        ? 'Place order (steps 1–4)'
-        : 'Add to cart only (steps 1–3)';
-
-    return res.status(202).json({
-      success: true,
-      queued: true,
-      dryRun,
-      action,
-      message: dryRun
-        ? `Dry-run queued — ${actionLabel}`
-        : `Live job started — ${actionLabel}`,
-      data: row,
-    });
-  } catch (error) {
-    console.error('[Homelegance] addToCart error:', error);
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || 'Failed to start add-to-cart',
-      code: error.code || 'ADD_TO_CART_ERROR',
-    });
+function homeleganceOrderFromRow(row) {
+  const fromPdf = AddToCartOrderModel.parseJsonField(row?.fetchPdfJson, null);
+  if (fromPdf && typeof fromPdf === 'object') {
+    if (fromPdf.homeleganceOrder) return fromPdf.homeleganceOrder;
+    if (fromPdf.pdfDocs || fromPdf.docUrls || fromPdf.purchaseOrder) return fromPdf;
   }
+  const fromPlace = AddToCartOrderModel.parseJsonField(row?.placeOrderJson, null);
+  if (fromPlace?.homeleganceOrder) return fromPlace.homeleganceOrder;
+  return null;
+}
+
+function addToCartFromRow(row) {
+  const fromCart = AddToCartOrderModel.parseJsonField(row?.addToCartJson, null);
+  if (fromCart?.addToCart) return fromCart.addToCart;
+  if (fromCart?.cartItems) {
+    return {
+      items: fromCart.cartItems,
+      status: fromCart.status || null,
+      updatedAt: fromCart.updatedAt || null,
+    };
+  }
+  const fromPlace = AddToCartOrderModel.parseJsonField(row?.placeOrderJson, null);
+  if (fromPlace?.addToCart) return fromPlace.addToCart;
+  return null;
 }
 
 function serializeCartRow(data) {
+  const legacyStatus = AddToCartOrderModel.deriveLegacyStatus(data);
+  const cartItems =
+    AddToCartOrderModel.parseJsonField(data.addToCartJson, null)?.cartItems ||
+    AddToCartOrderModel.parseJsonField(data.placeOrderJson, null)?.cartItems ||
+    [];
+  const hl = homeleganceOrderFromRow(data);
+  const addToCart = addToCartFromRow(data);
+
   return {
     orderId: data.orderId,
     brand: data.brand,
     marketplace: data.marketplace,
-    addedToCart: data.addedToCart,
-    status: data.status,
-    cartItems: data.cartItems,
+    mpn: data.mpn,
+    sku: data.sku,
+    isCombo: data.isCombo,
+    warehouses: data.warehouses || [],
+    carriers: data.carriers || [],
+    trackingNumbers: data.trackingNumbers || [],
+    currentAction: data.currentAction,
+    addToCartStatus: data.addToCartStatus,
+    placeOrderStatus: data.placeOrderStatus,
+    fetchPdfStatus: data.fetchPdfStatus,
+    addToCartJson: AddToCartOrderModel.parseJsonField(data.addToCartJson, null),
+    placeOrderJson: AddToCartOrderModel.parseJsonField(data.placeOrderJson, null),
+    fetchPdfJson: AddToCartOrderModel.parseJsonField(data.fetchPdfJson, null),
+    // Legacy fields for existing frontend
+    addedToCart: data.addToCartStatus === 'success',
+    status: legacyStatus,
+    cartItems,
     errorMessage: data.errorMessage,
-    listingJson: data.listingJson,
-    orderJson: data.orderJson,
+    listingJson: null,
+    orderJson: {
+      orderNo: data.orderId,
+      homeleganceOrder: hl,
+      addToCart,
+    },
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
 }
 
+/** GET /api/homelegance/add-to-cart — paginated list + filters */
+export async function listCartOrders(req, res) {
+  try {
+    const query = req.query || {};
+    let addedToCart;
+    if (query.addedToCart === 'true' || query.addedToCart === true) addedToCart = true;
+    if (query.addedToCart === 'false' || query.addedToCart === false) addedToCart = false;
+
+    let isCombo;
+    if (query.isCombo === 'true' || query.isCombo === true) isCombo = true;
+    if (query.isCombo === 'false' || query.isCombo === false) isCombo = false;
+
+    const { rows, total, page, limit, totalPages } = await AddToCartOrderModel.list({
+      orderId: query.orderId,
+      marketplace: query.marketplace,
+      brand: query.brand,
+      mpn: query.mpn,
+      sku: query.sku,
+      isCombo,
+      warehouse: query.warehouse,
+      carrier: query.carrier,
+      trackingNumber: query.trackingNumber || query.tracking,
+      currentAction: query.currentAction,
+      addToCartStatus: query.addToCartStatus,
+      placeOrderStatus: query.placeOrderStatus,
+      fetchPdfStatus: query.fetchPdfStatus,
+      addedToCart,
+      status: query.status,
+      page: query.page,
+      limit: query.limit || query.take,
+      skip: query.skip || query.offset,
+    });
+
+    return res.json({
+      success: true,
+      total,
+      page,
+      limit,
+      totalPages,
+      data: rows.map((r) => serializeCartRow(r)),
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to list cart orders',
+      code: error.code || 'LIST_CART_ERROR',
+    });
+  }
+}
+
+/** GET /api/homelegance/add-to-cart/:orderId */
 export async function getCartStatus(req, res) {
   try {
     const { orderId } = req.params;
@@ -484,68 +482,116 @@ export async function getCartStatus(req, res) {
   }
 }
 
-/** POST /api/homelegance/add-to-cart/bulk — cart rows by orderIds (queue Docs/JSON). */
-export async function getCartBulk(req, res) {
+export async function addToCart(req, res) {
   try {
-    const orderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
-    const rows = await AddToCartOrderModel.findByOrderIds(orderIds);
-    const byOrderId = {};
-    for (const row of rows) {
-      const oj = row.orderJson && typeof row.orderJson === 'object' ? row.orderJson : {};
-      // Strip heavy listing dump — keep only homeleganceOrder for Docs/JSON
-      byOrderId[row.orderId] = {
-        orderId: row.orderId,
-        brand: row.brand,
-        marketplace: row.marketplace,
-        addedToCart: row.addedToCart,
-        status: row.status,
-        errorMessage: row.errorMessage,
-        orderJson: {
-          orderNo: oj.orderNo || oj.order_no || row.orderId,
-          homeleganceOrder: oj.homeleganceOrder || null,
-          addToCart: oj.addToCart || null,
-        },
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      };
+    const body = req.body || {};
+    const errors = validatePayload(body);
+    if (errors.length) {
+      return res.status(400).json({
+        success: false,
+        error: errors.join('; '),
+        code: 'VALIDATION_ERROR',
+      });
     }
-    return res.json({ success: true, data: byOrderId });
-  } catch (error) {
-    console.error('[Cart] bulk error:', error);
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || 'Failed to bulk get cart orders',
-      code: error.code || 'CART_BULK_ERROR',
+
+    const orderId = String(body.orderId).trim();
+    const existing = await AddToCartOrderModel.findByOrderId(orderId);
+
+    const actionPeek = resolveAction(body.action);
+    const isRunning =
+      runningJobs.has(orderId) ||
+      existing?.addToCartStatus === 'running' ||
+      existing?.placeOrderStatus === 'running' ||
+      existing?.fetchPdfStatus === 'running';
+
+    if (existing?.placeOrderStatus === 'success' && !body.force) {
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'Homelegance order already placed. Pass force=true to re-run.',
+        data: serializeCartRow(existing),
+      });
+    }
+
+    if (
+      existing?.addToCartStatus === 'success' &&
+      actionPeek === 'add_to_cart' &&
+      !body.force
+    ) {
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'Already added to cart. Pass force=true to re-run, or action=place_order to checkout.',
+        data: serializeCartRow(existing),
+      });
+    }
+
+    if (isRunning) {
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'Add-to-cart already in progress',
+        data: existing ? serializeCartRow(existing) : existing,
+      });
+    }
+
+    const stopBeforeConfirm =
+      body.stopBeforeConfirm === true ||
+      body.stopBeforeConfirm === 'true' ||
+      body.rehearsal === true ||
+      body.rehearsal === 'true';
+    let dryRun = body.dryRun === false || body.dryRun === 'false' ? false : true;
+    if (stopBeforeConfirm) dryRun = false;
+    const action = stopBeforeConfirm ? 'place_order' : actionPeek;
+
+    const denorm = AddToCartOrderModel.extractDenormFromOrderJson(body.orderJson);
+    const row = await AddToCartOrderModel.upsertPending({
+      orderId,
+      brand: String(body.brand).trim(),
+      marketplace: String(body.marketplace).trim(),
+      orderJson: body.orderJson,
+      denorm,
+      resetActionStatuses: false,
     });
-  }
-}
 
-export async function listCartOrders(req, res) {
-  try {
-    const query = req.query || {};
-    let addedToCart;
-    if (query.addedToCart === 'true' || query.addedToCart === true) addedToCart = true;
-    if (query.addedToCart === 'false' || query.addedToCart === false) addedToCart = false;
-
-    const { rows, total } = await AddToCartOrderModel.list({
-      marketplace: query.marketplace,
-      brand: query.brand,
-      addedToCart,
-      status: query.status,
-      take: query.take || query.limit,
-      skip: query.skip || query.offset,
+    jobOptions.set(orderId, {
+      dryRun,
+      action,
+      stopBeforeConfirm,
+      listingJson: body.listingJson,
+      orderJson: body.orderJson,
+      brand: String(body.brand).trim(),
+      marketplace: String(body.marketplace).trim(),
     });
 
-    return res.json({
+    setImmediate(() => {
+      processJob(orderId).catch((e) =>
+        console.error(`[Homelegance] unhandled job error ${orderId}:`, e)
+      );
+    });
+
+    const actionLabel = stopBeforeConfirm
+      ? 'Rehearsal (browser open — stop before Confirm Order)'
+      : action === 'place_order'
+        ? 'Place order'
+        : 'Add to cart only';
+
+    return res.status(202).json({
       success: true,
-      total,
-      data: rows.map((r) => serializeCartRow(r)),
+      queued: true,
+      dryRun,
+      action,
+      message: dryRun
+        ? `Dry-run queued — ${actionLabel}`
+        : `Live job started — ${actionLabel}`,
+      data: serializeCartRow(row),
     });
   } catch (error) {
+    console.error('[Homelegance] addToCart error:', error);
     return res.status(error.status || 500).json({
       success: false,
-      error: error.message || 'Failed to list cart orders',
-      code: error.code || 'LIST_CART_ERROR',
+      error: error.message || 'Failed to start add-to-cart',
+      code: error.code || 'ADD_TO_CART_ERROR',
     });
   }
 }
@@ -570,7 +616,6 @@ export async function fetchOrderPdf(req, res) {
         : { orderNo: orderId };
     if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
 
-    // Ensure row exists — if DB tunnel is down, still fetch PDF using request body
     let row = null;
     try {
       row = await AddToCartOrderModel.findByOrderId(orderId);
@@ -579,9 +624,8 @@ export async function fetchOrderPdf(req, res) {
           orderId,
           brand,
           marketplace,
-          listingJson:
-            body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : {},
           orderJson,
+          denorm: AddToCartOrderModel.extractDenormFromOrderJson(orderJson),
         });
       }
     } catch (dbErr) {
@@ -591,9 +635,20 @@ export async function fetchOrderPdf(req, res) {
       );
     }
 
-    // Use the PO we typed at place-order (e.g. NG-CS697262442), not a rebuilt month prefix
+    const placeBlob = AddToCartOrderModel.parseJsonField(row?.placeOrderJson, null);
+    const pdfBlob = AddToCartOrderModel.parseJsonField(row?.fetchPdfJson, null);
+    const orderJsonForPo = {
+      ...orderJson,
+      homeleganceOrder:
+        placeBlob?.homeleganceOrder ||
+        pdfBlob?.homeleganceOrder ||
+        pdfBlob ||
+        orderJson.homeleganceOrder ||
+        null,
+    };
+
     const purchaseOrder = resolvePurchaseOrder(
-      (row && row.orderJson) || orderJson,
+      orderJsonForPo,
       (row && row.marketplace) || marketplace,
       body.purchaseOrder || body.po
     );
@@ -606,28 +661,21 @@ export async function fetchOrderPdf(req, res) {
       });
     }
 
-    let statusRun = null;
+    runningJobs.add(orderId);
     try {
-      statusRun = await ensureStatusRun({
-        orderId,
-        brand: brand || (row && row.brand) || 'Homelegance',
-        marketplace: marketplace || (row && row.marketplace) || 'GIGA',
-      });
-      await setStep(statusRun.id, 'downloadPurchaseOrderDoc', 'running');
-    } catch (statusErr) {
-      console.warn(
-        `[Homelegance] could not open Status run for fetch-pdf ${orderId}:`,
-        statusErr?.message || statusErr
-      );
+      if (row) {
+        await AddToCartOrderModel.markActionRunning(orderId, 'fetch_pdf');
+      }
+    } catch (_) {
+      /* ignore */
     }
 
-    runningJobs.add(orderId);
     let fetchResult;
     try {
       fetchResult = await runFetchSalesOrderPdf({
         orderId,
         brand: brand || 'Homelegance',
-        orderJson: (row && row.orderJson) || orderJson,
+        orderJson: orderJsonForPo,
         marketplace: (row && row.marketplace) || marketplace,
         purchaseOrder,
       });
@@ -636,56 +684,68 @@ export async function fetchOrderPdf(req, res) {
     }
 
     if (!fetchResult.success || !fetchResult.pdfDocs?.length) {
-      if (statusRun?.id) {
-        try {
-          await markFailed(
-            statusRun.id,
-            'downloadPurchaseOrderDoc',
-            fetchResult.error || 'PDF not found for this Purchase Order #'
-          );
-        } catch {
-          /* ignore */
+      const failPayload = {
+        success: false,
+        purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
+        salesOrder: fetchResult.salesOrder || null,
+        error: fetchResult.error || 'PDF not found for this Purchase Order #',
+        updatedAt: new Date().toISOString(),
+      };
+      try {
+        if (row) {
+          await AddToCartOrderModel.markActionResult(orderId, {
+            action: 'fetch_pdf',
+            status: 'failed',
+            errorMessage: failPayload.error,
+            json: failPayload,
+          });
         }
+      } catch (_) {
+        /* ignore */
       }
       return res.status(404).json({
         success: false,
-        error: fetchResult.error || 'PDF not found for this Purchase Order #',
+        error: failPayload.error,
         code: 'PDF_FETCH_FAILED',
-        purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
-        salesOrder: fetchResult.salesOrder || null,
+        purchaseOrder: failPayload.purchaseOrder,
+        salesOrder: failPayload.salesOrder,
       });
     }
 
     const pdfDocsRaw = fetchResult.pdfDocs || [];
     const responseBuffer = pdfDocsRaw[0]?._buffer || null;
-    // Never persist local paths / buffers in DB — S3 URL only
     const pdfDocs = pdfDocsRaw.map((d) => {
       const { _buffer, filePath, ...rest } = d || {};
       return { ...rest, filePath: null };
     });
-    const baseOrderJson =
-      (row && row.orderJson && typeof row.orderJson === 'object' ? row.orderJson : null) ||
-      orderJson;
-    const prevHl = (baseOrderJson && baseOrderJson.homeleganceOrder) || {};
-    const nextOrderJson = {
-      ...baseOrderJson,
-      homeleganceOrder: {
-        ...prevHl,
-        purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
-        salesOrder: fetchResult.salesOrder || prevHl.salesOrder || null,
-        pdfDocs,
-        docUrls: pdfDocs.map((d) => d.url || d.relativePath || d.fileName).filter(Boolean),
-        updatedAt: new Date().toISOString(),
-      },
+
+    const prevHl = homeleganceOrderFromRow(row) || {};
+    const homeleganceOrder = {
+      ...prevHl,
+      purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
+      salesOrder: fetchResult.salesOrder || prevHl.salesOrder || null,
+      pdfDocs,
+      docUrls: pdfDocs.map((d) => d.url || d.relativePath || d.fileName).filter(Boolean),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const fetchPdfPayload = {
+      success: true,
+      purchaseOrder: homeleganceOrder.purchaseOrder,
+      salesOrder: homeleganceOrder.salesOrder,
+      pdfDocs,
+      docUrls: homeleganceOrder.docUrls,
+      homeleganceOrder,
+      updatedAt: homeleganceOrder.updatedAt,
     };
 
     try {
-      await AddToCartOrderModel.markResult(orderId, {
-        cartItems: (row && row.cartItems) || [],
-        addedToCart: (row && row.addedToCart) || false,
-        status: (row && row.status) || 'pending',
-        errorMessage: (row && row.errorMessage) || null,
-        orderJson: nextOrderJson,
+      await AddToCartOrderModel.markActionResult(orderId, {
+        action: 'fetch_pdf',
+        status: 'success',
+        errorMessage: null,
+        json: fetchPdfPayload,
+        denorm: AddToCartOrderModel.extractDenormFromOrderJson(orderJson),
       });
     } catch (dbSaveErr) {
       console.warn(
@@ -694,24 +754,8 @@ export async function fetchOrderPdf(req, res) {
       );
     }
 
-    if (statusRun?.id) {
-      try {
-        await setStep(statusRun.id, 'downloadPurchaseOrderDoc', 'success', {
-          errorStep: null,
-          errorMessage: null,
-          success: null,
-        });
-      } catch (statusSaveErr) {
-        console.warn(
-          '[Homelegance] PDF ok but Status save failed:',
-          statusSaveErr?.message || statusSaveErr
-        );
-      }
-    }
-
     const fileName = pdfDocs[0]?.fileName || `${orderId}-homelegance.pdf`;
     const s3Url = pdfDocs[0]?.url || null;
-    // JSON only — never Content-Disposition/attachment (that triggers browser Save As)
     return res.json({
       success: true,
       fileName,
@@ -724,99 +768,27 @@ export async function fetchOrderPdf(req, res) {
     });
   } catch (error) {
     console.error('[Homelegance] fetchOrderPdf error:', error);
+    try {
+      const orderId = String(req.params.orderId || '').trim();
+      if (orderId) {
+        await AddToCartOrderModel.markActionResult(orderId, {
+          action: 'fetch_pdf',
+          status: 'failed',
+          errorMessage: error.message || String(error),
+          json: {
+            success: false,
+            error: error.message || String(error),
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      }
+    } catch (_) {
+      /* ignore */
+    }
     return res.status(error.status || 500).json({
       success: false,
       error: error.message || 'Failed to fetch PDF',
       code: error.code || 'PDF_FETCH_ERROR',
-    });
-  }
-}
-
-/**
- * GET /api/homelegance/add-to-cart/:orderId/pdf
- * Download Homelegance order PDF saved after place (matched by Purchase Order #).
- */
-export async function downloadOrderPdf(req, res) {
-  try {
-    const { orderId } = req.params;
-    const data = await AddToCartOrderModel.findByOrderId(orderId);
-    if (!data) {
-      return res.status(404).json({
-        success: false,
-        error: 'AddToCartOrder not found',
-        code: 'NOT_FOUND',
-      });
-    }
-
-    const hl = data.orderJson?.homeleganceOrder || {};
-    const pdfDocs = Array.isArray(hl.pdfDocs) ? hl.pdfDocs : [];
-    const requested = String(req.query.file || '').trim();
-
-    let chosen =
-      (requested && pdfDocs.find((d) => d.fileName === requested || path.basename(d.filePath || '') === requested)) ||
-      pdfDocs.find((d) => d.fileName || d.filePath) ||
-      null;
-
-    if (!chosen) {
-      return res.status(404).json({
-        success: false,
-        error: 'No Homelegance PDF saved for this order yet',
-        code: 'PDF_NOT_FOUND',
-        purchaseOrder: hl.purchaseOrder || hl.shipping?.po || null,
-        salesOrder: hl.salesOrder || null,
-      });
-    }
-
-    const fileName = chosen.fileName || `${orderId}-homelegance.pdf`;
-    // Prefer streaming bytes (email attach / CORS) over redirect to Contabo
-    const remoteUrl = String(chosen.url || '').trim();
-    if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
-      try {
-        const upstream = await fetch(remoteUrl);
-        if (upstream.ok) {
-          const buf = Buffer.from(await upstream.arrayBuffer());
-          if (buf.length > 0) {
-            res.setHeader('Content-Type', 'application/pdf');
-            res.setHeader(
-              'Content-Disposition',
-              `inline; filename="${path.basename(fileName)}"`
-            );
-            res.setHeader('X-Homelegance-S3-Url', remoteUrl);
-            return res.send(buf);
-          }
-        }
-      } catch (proxyErr) {
-        console.warn(
-          '[Homelegance] S3 proxy failed, falling back to disk/redirect:',
-          proxyErr?.message || proxyErr
-        );
-      }
-    }
-
-    const full =
-      resolveHomelegancePdfFile(fileName) ||
-      (chosen.filePath && resolveHomelegancePdfFile(path.basename(chosen.filePath)));
-    if (!full) {
-      if (remoteUrl) {
-        res.setHeader('X-Homelegance-S3-Url', remoteUrl);
-        return res.redirect(remoteUrl);
-      }
-      return res.status(404).json({
-        success: false,
-        error: 'PDF not on S3 and not on disk',
-        code: 'PDF_FILE_MISSING',
-        fileName,
-      });
-    }
-
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(full)}"`);
-    return res.sendFile(full);
-  } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || 'Failed to download PDF',
-      code: error.code || 'PDF_DOWNLOAD_ERROR',
     });
   }
 }

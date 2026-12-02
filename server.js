@@ -2,8 +2,25 @@ import './src/config/loadEnv.js';
 import app from './app.js';
 import prisma, { disconnect, healthCheck } from './src/config/database.js';
 import { disconnectNodeDb } from './src/config/nodeDatabase.js';
+import { getS3StartupInfo } from './src/utils/homelegance/s3Storage.js';
 
 const PORT = process.env.PORT || 8002;
+
+function envName() {
+  const raw = String(process.env.NODE_ENV || 'development').trim().toLowerCase();
+  if (raw === 'production' || raw === 'prod') return 'production';
+  if (raw === 'staging' || raw === 'stage') return 'staging';
+  return raw || 'development';
+}
+
+function safeDbHost(databaseUrl) {
+  try {
+    const u = new URL(String(databaseUrl || '').replace(/^postgresql:/i, 'http:'));
+    return u.host || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 async function gracefulShutdown(signal) {
   console.log(`Received ${signal}, shutting down opt_backend...`);
@@ -33,29 +50,33 @@ async function startServer() {
            EXISTS (
              SELECT 1 FROM information_schema.tables
              WHERE table_schema = 'public' AND table_name = 'AddToCartOrder'
-           ) AS has_add_to_cart_order,
-           EXISTS (
-             SELECT 1 FROM information_schema.tables
-             WHERE table_schema = 'public' AND table_name = 'Status'
-           ) AS has_status
+           ) AS has_add_to_cart_order
   `;
   const info = Array.isArray(dbInfo) ? dbInfo[0] : dbInfo;
-  console.log(
-    `[opt_backend] Giga DB=${info?.db} AddToCartOrder=${info?.has_add_to_cart_order ? 'yes' : 'MISSING'} Status=${info?.has_status ? 'yes' : 'MISSING'}`
-  );
   if (!info?.has_add_to_cart_order) {
     throw new Error(
       'AddToCartOrder table missing on Giga DB. Run: node scripts/create_add_to_cart_order_giga.js'
     );
   }
-  if (!info?.has_status) {
-    console.warn(
-      '[opt_backend] Status table missing — run: node scripts/create_status_table_giga.js'
-    );
-  }
+
+  const s3 = getS3StartupInfo();
+  const env = envName();
+  const dbName = info?.db || 'unknown';
+  const dbHost = safeDbHost(process.env.DATABASE_URL);
 
   app.listen(PORT, () => {
-    console.log(`opt_backend listening on port ${PORT}`);
+    console.log('');
+    console.log('=== opt_backend ===');
+    console.log(`env        : ${env}`);
+    console.log(`database   : connected  db=${dbName}  host=${dbHost}`);
+    console.log(`port       : ${PORT}`);
+    console.log(
+      s3.connected
+        ? `s3         : connected  bucket=${s3.bucket}  endpoint=${s3.endpoint}`
+        : 's3         : not configured'
+    );
+    console.log('===================');
+    console.log('');
   });
 }
 

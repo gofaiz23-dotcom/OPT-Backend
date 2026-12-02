@@ -2,9 +2,7 @@ import { Router } from 'express';
 import { authenticateJwtOrInternalApiKey } from '../../middlewares/homelegance/auth.js';
 import {
   addToCart,
-  downloadOrderPdf,
   fetchOrderPdf,
-  getCartBulk,
   getCartStatus,
   listCartOrders,
 } from '../../controllers/homelegance/addToCartOrder.controller.js';
@@ -13,22 +11,16 @@ const router = Router();
 
 router.use(authenticateJwtOrInternalApiKey);
 
-/** POST /api/homelegance/add-to-cart */
-router.post('/', addToCart);
-
-/** GET /api/homelegance/add-to-cart */
+/** GET /api/homelegance/add-to-cart — list with pagination + filters */
 router.get('/', listCartOrders);
 
-/** POST /api/homelegance/add-to-cart/bulk — rows by orderIds */
-router.post('/bulk', getCartBulk);
-
-/** POST /api/homelegance/add-to-cart/:orderId/fetch-pdf — login + Open Orders PDF by PO# */
-router.post('/:orderId/fetch-pdf', fetchOrderPdf);
-
-/** GET /api/homelegance/add-to-cart/:orderId/pdf — download saved Homelegance PDF */
-router.get('/:orderId/pdf', downloadOrderPdf);
-
-/** GET /api/homelegance/add-to-cart/:orderId */
+/** GET /api/homelegance/add-to-cart/:orderId — one row by orderId */
 router.get('/:orderId', getCartStatus);
+
+/** POST /api/homelegance/add-to-cart — action=add_to_cart | place_order */
+router.post('/', addToCart);
+
+/** POST /api/homelegance/add-to-cart/:orderId/fetch-pdf — sales order PDF → S3 */
+router.post('/:orderId/fetch-pdf', fetchOrderPdf);
 
 export default router;

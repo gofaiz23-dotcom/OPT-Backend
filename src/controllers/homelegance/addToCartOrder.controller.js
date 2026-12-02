@@ -10,6 +10,11 @@ import {
   runFetchSalesOrderPdf,
   runStep4Checkout,
 } from '../../services/homelegance/step_4_checkout.service.js';
+import {
+  ensureStatusRun,
+  markFailed,
+  setStep,
+} from '../../services/automate/statusSteps.service.js';
 
 const runningJobs = new Set();
 /** orderId → { dryRun, action } */
@@ -201,6 +206,60 @@ async function runSteps(opts = {}) {
   });
 }
 
+async function syncStatusForCartJob({ orderId, row, action, result, statusRun }) {
+  if (!statusRun?.id) return;
+  const runId = statusRun.id;
+  try {
+    const okCart =
+      result.status === 'cart_ready' ||
+      result.status === 'order_placed' ||
+      result.status === 'rehearsal_ok' ||
+      result.status === 'dry_run_ok' ||
+      result.addedToCart;
+
+    if (okCart) {
+      await setStep(runId, 'addToCart', 'success');
+    } else if (result.status === 'partial') {
+      await setStep(runId, 'addToCart', 'failed', {
+        errorStep: 'addToCart',
+        errorMessage: result.errorMessage || 'Partial cart',
+        success: false,
+      });
+    } else {
+      await markFailed(runId, 'addToCart', result.errorMessage || 'Add to cart failed');
+      return;
+    }
+
+    if (action !== 'place_order') return;
+
+    if (result.status === 'order_placed' || result.status === 'rehearsal_ok') {
+      await setStep(runId, 'placeOrder', 'success', {
+        errorStep: null,
+        errorMessage: null,
+        success: null,
+      });
+      const pdfDocs =
+        result.checkout?.pdfDocs ||
+        result.orderJson?.homeleganceOrder?.pdfDocs ||
+        [];
+      if (Array.isArray(pdfDocs) && pdfDocs.length > 0) {
+        await setStep(runId, 'downloadPurchaseOrderDoc', 'success');
+      }
+    } else {
+      await markFailed(
+        runId,
+        'placeOrder',
+        result.errorMessage || 'Place order / payment failed'
+      );
+    }
+  } catch (e) {
+    console.warn(
+      `[Homelegance] Status sync failed orderId=${orderId}:`,
+      e?.message || e
+    );
+  }
+}
+
 async function processJob(orderId) {
   if (runningJobs.has(orderId)) return;
   runningJobs.add(orderId);
@@ -213,12 +272,30 @@ async function processJob(orderId) {
   const dryRun = Boolean(opts.dryRun);
   const action = resolveAction(opts.action);
   const stopBeforeConfirm = Boolean(opts.stopBeforeConfirm);
+  let statusRun = null;
 
   try {
     const row = await AddToCartOrderModel.findByOrderId(orderId);
     if (!row) return;
 
     await AddToCartOrderModel.markAdding(orderId);
+
+    try {
+      statusRun = await ensureStatusRun({
+        orderId,
+        brand: row.brand,
+        marketplace: row.marketplace,
+      });
+      await setStep(statusRun.id, 'addToCart', 'running');
+      if (action === 'place_order') {
+        await setStep(statusRun.id, 'placeOrder', 'pending');
+      }
+    } catch (statusErr) {
+      console.warn(
+        `[Homelegance] could not open Status run for ${orderId}:`,
+        statusErr?.message || statusErr
+      );
+    }
 
     const result = await runSteps({
       orderJson: row.orderJson,
@@ -236,6 +313,8 @@ async function processJob(orderId) {
       status: result.status,
       errorMessage: result.errorMessage,
     });
+
+    await syncStatusForCartJob({ orderId, row, action, result, statusRun });
   } catch (error) {
     console.error(`[Homelegance] job failed orderId=${orderId}:`, error);
     try {
@@ -247,6 +326,17 @@ async function processJob(orderId) {
       });
     } catch (e) {
       console.error(`[Homelegance] failed to persist error for ${orderId}:`, e);
+    }
+    if (statusRun?.id) {
+      try {
+        await markFailed(
+          statusRun.id,
+          action === 'place_order' ? 'placeOrder' : 'addToCart',
+          error.message || String(error)
+        );
+      } catch {
+        /* ignore */
+      }
     }
   } finally {
     runningJobs.delete(orderId);
@@ -516,6 +606,21 @@ export async function fetchOrderPdf(req, res) {
       });
     }
 
+    let statusRun = null;
+    try {
+      statusRun = await ensureStatusRun({
+        orderId,
+        brand: brand || (row && row.brand) || 'Homelegance',
+        marketplace: marketplace || (row && row.marketplace) || 'GIGA',
+      });
+      await setStep(statusRun.id, 'downloadPurchaseOrderDoc', 'running');
+    } catch (statusErr) {
+      console.warn(
+        `[Homelegance] could not open Status run for fetch-pdf ${orderId}:`,
+        statusErr?.message || statusErr
+      );
+    }
+
     runningJobs.add(orderId);
     let fetchResult;
     try {
@@ -531,6 +636,17 @@ export async function fetchOrderPdf(req, res) {
     }
 
     if (!fetchResult.success || !fetchResult.pdfDocs?.length) {
+      if (statusRun?.id) {
+        try {
+          await markFailed(
+            statusRun.id,
+            'downloadPurchaseOrderDoc',
+            fetchResult.error || 'PDF not found for this Purchase Order #'
+          );
+        } catch {
+          /* ignore */
+        }
+      }
       return res.status(404).json({
         success: false,
         error: fetchResult.error || 'PDF not found for this Purchase Order #',
@@ -576,6 +692,21 @@ export async function fetchOrderPdf(req, res) {
         '[Homelegance] PDF uploaded but DB save failed:',
         dbSaveErr?.message || dbSaveErr
       );
+    }
+
+    if (statusRun?.id) {
+      try {
+        await setStep(statusRun.id, 'downloadPurchaseOrderDoc', 'success', {
+          errorStep: null,
+          errorMessage: null,
+          success: null,
+        });
+      } catch (statusSaveErr) {
+        console.warn(
+          '[Homelegance] PDF ok but Status save failed:',
+          statusSaveErr?.message || statusSaveErr
+        );
+      }
     }
 
     const fileName = pdfDocs[0]?.fileName || `${orderId}-homelegance.pdf`;
@@ -637,15 +768,39 @@ export async function downloadOrderPdf(req, res) {
     }
 
     const fileName = chosen.fileName || `${orderId}-homelegance.pdf`;
-    if (chosen.url) {
-      res.setHeader('X-Homelegance-S3-Url', chosen.url);
-      return res.redirect(chosen.url);
+    // Prefer streaming bytes (email attach / CORS) over redirect to Contabo
+    const remoteUrl = String(chosen.url || '').trim();
+    if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
+      try {
+        const upstream = await fetch(remoteUrl);
+        if (upstream.ok) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.length > 0) {
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader(
+              'Content-Disposition',
+              `inline; filename="${path.basename(fileName)}"`
+            );
+            res.setHeader('X-Homelegance-S3-Url', remoteUrl);
+            return res.send(buf);
+          }
+        }
+      } catch (proxyErr) {
+        console.warn(
+          '[Homelegance] S3 proxy failed, falling back to disk/redirect:',
+          proxyErr?.message || proxyErr
+        );
+      }
     }
 
     const full =
       resolveHomelegancePdfFile(fileName) ||
       (chosen.filePath && resolveHomelegancePdfFile(path.basename(chosen.filePath)));
     if (!full) {
+      if (remoteUrl) {
+        res.setHeader('X-Homelegance-S3-Url', remoteUrl);
+        return res.redirect(remoteUrl);
+      }
       return res.status(404).json({
         success: false,
         error: 'PDF not on S3 and not on disk',

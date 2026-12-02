@@ -83,6 +83,40 @@ function marketplacePoCode(marketplace) {
   return (m.charAt(0) || 'G').toUpperCase();
 }
 
+/**
+ * Marketplace codes for saved docs: Giga→G, Walmart→WM, Overstock→OV, Amazon→AZ
+ * e.g. G-CS697262442-SalesOrder.pdf / G-CS697262442-BOL.pdf / G-CS697262442-label.pdf
+ */
+export function marketplaceDocCode(marketplace) {
+  const m = String(marketplace || '').trim().toLowerCase();
+  if (/walmart|^wm$/i.test(m)) return 'WM';
+  if (/overstock|over\s*stock|^ov$|^os$/i.test(m)) return 'OV';
+  if (/amazon|^az$/i.test(m)) return 'AZ';
+  if (/giga|^g$/i.test(m)) return 'G';
+  return (m.charAt(0) || 'G').toUpperCase();
+}
+
+/** kind: SalesOrder | BOL | label | other-label */
+export function buildOrderDocFileName({
+  marketplace,
+  orderId,
+  kind,
+  index = 0,
+  ext = '.pdf',
+} = {}) {
+  const code = marketplaceDocCode(marketplace);
+  const num = String(orderId || '')
+    .trim()
+    .replace(/[^\w-]/g, '');
+  const safeNum = num || 'ORDER';
+  const kindPart = String(kind || 'doc').trim() || 'doc';
+  const suffix = index > 0 ? `-${index + 1}` : '';
+  const extension = String(ext || '.pdf').startsWith('.')
+    ? String(ext || '.pdf')
+    : `.${ext}`;
+  return `${code}-${safeNum}-${kindPart}${suffix}${extension}`;
+}
+
 /** PO# = month letter + marketplace code + "-" + order number → e.g. NG-1234455, NWM-1234455 */
 export function buildPoNumber(orderJson, marketplace) {
   const orderNo = String(
@@ -722,14 +756,25 @@ async function scrapeCheckoutSummary(page) {
  */
 async function uploadPurchasePdfBuffer(
   buffer,
-  { brand, orderId, safePo, salesOrder, stamp, source, purchaseOrder, salesOrder2Url }
+  {
+    brand,
+    orderId,
+    safePo,
+    salesOrder,
+    stamp,
+    source,
+    purchaseOrder,
+    salesOrder2Url,
+    marketplace,
+  }
 ) {
-  // Clear name on S3: sales-order.pdf (or sales-order-SSH093086.pdf)
-  const soPart = String(salesOrder || '')
-    .trim()
-    .replace(/[^\w.-]+/g, '_')
-    .slice(0, 40);
-  const s3Name = soPart ? `sales-order-${soPart}.pdf` : `sales-order-${safePo || 'PO'}.pdf`;
+  // G-{orderNo}-SalesOrder.pdf (marketplace code + order id)
+  const s3Name = buildOrderDocFileName({
+    marketplace: marketplace || 'Giga',
+    orderId: orderId || safePo || purchaseOrder,
+    kind: 'SalesOrder',
+    ext: '.pdf',
+  });
   const doc = {
     type: 'pdf',
     source: source || 'open-orders-download-s3',
@@ -972,12 +1017,13 @@ async function clickOpenOrdersDownloadPdf(page, poVal) {
  *
  * @param {import('playwright').Page} page
  * @param {string} poNumber
- * @param {{ orderId?: string, brand?: string }} [opts]
+ * @param {{ orderId?: string, brand?: string, marketplace?: string }} [opts]
  */
 export async function downloadPdfViaOpenOrders(page, poNumber, opts = {}) {
   const po = String(poNumber || '').trim();
   if (!po) return { ok: false, error: 'No PO# to search', docs: [] };
   const brand = String(opts.brand || 'Homelegance').trim() || 'Homelegance';
+  const marketplace = String(opts.marketplace || 'Giga').trim() || 'Giga';
   const orderId = String(
     opts.orderId ||
       opts.orderNo ||
@@ -1465,6 +1511,7 @@ export async function downloadPdfViaOpenOrders(page, poNumber, opts = {}) {
       source,
       purchaseOrder: po,
       salesOrder2Url: sourceUrl || absPdfUrl || null,
+      marketplace,
     });
     docs.push(doc);
     return doc;
@@ -1548,7 +1595,16 @@ async function downloadEventToBuffer(download) {
  * Fallback: PDF buttons/links on the confirm page itself.
  * Buffer only — never write local files (server-safe).
  */
-async function captureOrderPdf(page, { orderNo, downloadPromise = null, orderId = null, brand = 'Homelegance' } = {}) {
+async function captureOrderPdf(
+  page,
+  {
+    orderNo,
+    downloadPromise = null,
+    orderId = null,
+    brand = 'Homelegance',
+    marketplace = 'Giga',
+  } = {}
+) {
   const docs = [];
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const base = String(orderNo || 'HL').replace(/[^\w.-]+/g, '_');
@@ -1565,6 +1621,7 @@ async function captureOrderPdf(page, { orderNo, downloadPromise = null, orderId 
         source,
         purchaseOrder: orderNo || null,
         salesOrder2Url: null,
+        marketplace,
       });
       docs.push(doc);
       return;
@@ -1572,7 +1629,11 @@ async function captureOrderPdf(page, { orderNo, downloadPromise = null, orderId 
     docs.push({
       type: 'pdf',
       source,
-      fileName: `${base}-${stamp}.pdf`,
+      fileName: buildOrderDocFileName({
+        marketplace,
+        orderId: orderNo || base,
+        kind: 'SalesOrder',
+      }),
       filePath: null,
       url: null,
       _buffer: buf,
@@ -1872,6 +1933,7 @@ export async function runStep4Checkout(opts = {}) {
       openOrdersPdf = await downloadPdfViaOpenOrders(page, poForPdf, {
         orderId: orderIdForPdf,
         brand: 'Homelegance',
+        marketplace,
       });
       stepsLog.push({
         openOrdersPdf: {
@@ -1891,6 +1953,7 @@ export async function runStep4Checkout(opts = {}) {
         orderNo: poForPdf,
         orderId: orderIdForPdf,
         brand: 'Homelegance',
+        marketplace,
       });
       pdfDocs = fallback;
       stepsLog.push({ pdfFallback: fallback.length });
@@ -1986,6 +2049,7 @@ export async function runFetchSalesOrderPdf(opts = {}) {
     const pdf = await downloadPdfViaOpenOrders(page, po, {
       orderId: orderId || po.replace(/^[A-Z]+-/, ''),
       brand,
+      marketplace,
     });
     result.salesOrder = pdf.salesOrder || null;
     result.pdfDocs = pdf.docs || [];

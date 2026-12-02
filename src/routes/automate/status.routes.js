@@ -5,6 +5,7 @@ import {
   getStatusByRunId,
   getStatusBulk,
   listStatus,
+  markStatusSteps,
   runAutomation,
 } from '../../controllers/automate/status.controller.js';
 
@@ -20,6 +21,9 @@ router.get('/status', listStatus);
 
 /** POST /api/automate/status/bulk — latest Status per orderId */
 router.post('/status/bulk', getStatusBulk);
+
+/** POST /api/automate/status/:orderId/steps — manual one-by-one Status writes */
+router.post('/status/:orderId/steps', markStatusSteps);
 
 /** GET /api/automate/status/run/:id */
 router.get('/status/run/:id', getStatusByRunId);

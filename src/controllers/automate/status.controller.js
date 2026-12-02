@@ -1,5 +1,13 @@
 import StatusModel from '../../models/status.model.js';
 import { startAutomationRun } from '../../services/automate/runAutomation.service.js';
+import {
+  backfillStatusFromCart,
+  backfillStatusFromCartBulk,
+  ensureStatusRun,
+  markFailed,
+  setStep,
+  stepField,
+} from '../../services/automate/statusSteps.service.js';
 
 function bearerFromReq(req) {
   const authHeader = req.headers.authorization || req.headers.Authorization;
@@ -48,7 +56,10 @@ export async function getStatusByOrderId(req, res) {
     if (!orderId) {
       return res.status(400).json({ success: false, error: 'orderId required', code: 'VALIDATION_ERROR' });
     }
-    const latest = await StatusModel.findLatestByOrderId(orderId);
+    // Prefer live Status; backfill from AddToCartOrder when cart/PDF ran without Status writes
+    let latest =
+      (await backfillStatusFromCart(orderId).catch(() => null)) ||
+      (await StatusModel.findLatestByOrderId(orderId));
     if (!latest) {
       return res.status(404).json({
         success: false,
@@ -117,17 +128,96 @@ export async function listStatus(req, res) {
 export async function getStatusBulk(req, res) {
   try {
     const orderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
-    const rows = await StatusModel.findLatestByOrderIds(orderIds);
-    const byOrderId = {};
-    for (const row of rows) {
-      byOrderId[row.orderId] = row;
-    }
+    const byOrderId = await backfillStatusFromCartBulk(orderIds);
     return res.json({ success: true, data: byOrderId });
   } catch (error) {
     return res.status(error.status || 500).json({
       success: false,
       error: error.message || 'Failed to bulk get status',
       code: error.code || 'STATUS_BULK_ERROR',
+    });
+  }
+}
+
+const ALLOWED_STEPS = new Set([
+  'addToCart',
+  'placeOrder',
+  'downloadPurchaseOrderDoc',
+  'downloadDocs',
+  'addToQueue',
+]);
+
+/**
+ * POST /api/automate/status/:orderId/steps
+ * Manual one-by-one actions → write Status table steps.
+ * Body: { steps: [{ step, status, errorMessage? }], brand?, marketplace? }
+ *   or  { step, status, errorMessage?, brand?, marketplace? }
+ */
+export async function markStatusSteps(req, res) {
+  try {
+    const orderId = String(req.params.orderId || '').trim();
+    if (!orderId) {
+      return res.status(400).json({
+        success: false,
+        error: 'orderId required',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const body = req.body || {};
+    const rawSteps = Array.isArray(body.steps)
+      ? body.steps
+      : body.step
+        ? [{ step: body.step, status: body.status, errorMessage: body.errorMessage }]
+        : [];
+
+    if (!rawSteps.length) {
+      return res.status(400).json({
+        success: false,
+        error: 'step or steps[] required',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const run = await ensureStatusRun({
+      orderId,
+      brand: body.brand || 'Homelegance',
+      marketplace: body.marketplace || 'GIGA',
+      userId: req.user?.userId ?? body.userId ?? null,
+      userEmail: req.user?.email ?? body.userEmail ?? null,
+    });
+
+    let latest = run;
+    for (const item of rawSteps) {
+      const step = String(item?.step || '').trim();
+      const status = String(item?.status || 'success').trim().toLowerCase();
+      if (!ALLOWED_STEPS.has(step) || !stepField(step)) {
+        return res.status(400).json({
+          success: false,
+          error: `Invalid step: ${step}`,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      if (status === 'failed') {
+        latest = await markFailed(run.id, step, item?.errorMessage || `${step} failed`);
+      } else if (status === 'running' || status === 'pending' || status === 'skipped') {
+        latest = await setStep(run.id, step, status);
+      } else {
+        latest = await setStep(run.id, step, 'success', {
+          errorStep: null,
+          errorMessage: null,
+          success: null,
+        });
+      }
+    }
+
+    return res.json({ success: true, data: latest });
+  } catch (error) {
+    console.error('[Automate] markStatusSteps error:', error);
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to mark status steps',
+      code: error.code || 'STATUS_MARK_ERROR',
     });
   }
 }

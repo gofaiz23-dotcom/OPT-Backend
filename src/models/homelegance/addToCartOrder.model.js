@@ -6,6 +6,30 @@ export async function findByOrderId(orderId) {
   });
 }
 
+/** Rows for many orderIds (queue Docs / JSON enrichment). */
+export async function findByOrderIds(orderIds = []) {
+  const ids = [...new Set((orderIds || []).map((id) => String(id || '').trim()).filter(Boolean))].slice(
+    0,
+    500
+  );
+  if (ids.length === 0) return [];
+  // Keep payload small — queue only needs status + homeleganceOrder (place-order S3 PDFs)
+  return prisma.addToCartOrder.findMany({
+    where: { orderId: { in: ids } },
+    select: {
+      orderId: true,
+      brand: true,
+      marketplace: true,
+      addedToCart: true,
+      status: true,
+      errorMessage: true,
+      orderJson: true,
+      createdAt: true,
+      updatedAt: true,
+    },
+  });
+}
+
 export async function findById(id) {
   return prisma.addToCartOrder.findUnique({
     where: { id: Number(id) },
@@ -88,6 +112,7 @@ export async function markResult(
 
 export default {
   findByOrderId,
+  findByOrderIds,
   findById,
   list,
   upsertPending,

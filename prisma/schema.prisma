@@ -2,31 +2,24 @@ generator client {
   provider = "prisma-client-js"
 }
 
-// DATABASE_URL = Giga DB (hawaslytechgigadb). AddToCartOrder lives here.
-// NODE_DATABASE_URL = Node DB for Brands_Main_Sku_Inventory (see nodeDatabase.js).
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
-/// Homelegance add-to-cart automation state for OPT orders (Giga DB).
-/// Doc/label URLs live inside listingJson / orderJson (no separate docs columns).
 model AddToCartOrder {
-  id          Int      @id @default(autoincrement())
-  orderId     String   @unique @map("order_id")
-  brand       String
-  marketplace String
-  listingJson Json     @map("listing_json")
-  orderJson   Json     @map("order_json")
-  /// Products attempted / added on Homelegance: [{ subSku, qtyRequested, qtyAdded, mainSku, subUrl, status, error }]
-  cartItems   Json     @default("[]") @map("cart_items")
-  /// Fast UI gate: true only when every requested line was added
-  addedToCart Boolean  @default(false) @map("added_to_cart")
-  /// pending | adding | cart_ready | failed | partial
-  status      String   @default("pending")
-  errorMessage String? @map("error_message")
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  id           Int      @id @default(autoincrement())
+  orderId      String   @unique @map("order_id")
+  brand        String
+  marketplace  String
+  listingJson  Json     @map("listing_json")
+  orderJson    Json     @map("order_json")
+  cartItems    Json     @default("[]") @map("cart_items")
+  addedToCart  Boolean  @default(false) @map("added_to_cart")
+  status       String   @default("pending")
+  errorMessage String?  @map("error_message")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
 
   @@index([brand])
   @@index([marketplace])
@@ -34,4 +27,31 @@ model AddToCartOrder {
   @@index([status])
   @@index([createdAt])
   @@map("AddToCartOrder")
+}
+
+model Status {
+  id                             Int      @id @default(autoincrement())
+  orderId                        String   @map("order_id")
+  brand                          String
+  marketplace                    String
+  addToCartStatus                String   @default("pending") @map("add_to_cart_status")
+  placeOrderStatus               String   @default("pending") @map("place_order_status")
+  downloadPurchaseOrderDocStatus String   @default("pending") @map("download_purchase_order_doc_status")
+  downloadDocsStatus             String   @default("pending") @map("download_docs_status")
+  addToQueueStatus               String   @default("pending") @map("add_to_queue_status")
+  success                        Boolean? @map("success")
+  errorStep                      String?  @map("error_step")
+  errorMessage                   String?  @map("error_message")
+  userId                         Int?     @map("user_id")
+  userEmail                      String?  @map("user_email")
+  createdAt                      DateTime @default(now()) @map("created_at")
+  updatedAt                      DateTime @updatedAt @map("updated_at")
+
+  @@index([orderId])
+  @@index([brand])
+  @@index([marketplace])
+  @@index([success])
+  @@index([userId])
+  @@index([createdAt])
+  @@map("Status")
 }

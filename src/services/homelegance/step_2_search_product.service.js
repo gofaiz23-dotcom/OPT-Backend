@@ -146,6 +146,20 @@ async function resolveLineToProducts(line, brandName) {
   const parent = pickBestRow(matches, sku);
 
   if (!parent) {
+    // Batch Input only needs the model# — productCounts SKUs are still usable
+    if (line.fromProductCounts && sku) {
+      return [
+        {
+          subSku: sku,
+          qtyRequested: lineQty,
+          mainSku: null,
+          subUrl: null,
+          status: 'found',
+          error: null,
+          note: 'No inventory row — using productCounts model for Batch Input',
+        },
+      ];
+    }
     return [
       {
         subSku: sku,
@@ -177,26 +191,14 @@ async function resolveLineToProducts(line, brandName) {
       parent.mainUrl ||
       null;
 
-    if (!subUrl) {
-      products.push({
-        subSku: partSku,
-        qtyRequested: qtyForPart(partSku, lineQty, parent.quantity),
-        mainSku: parent.mainSku,
-        subUrl: null,
-        status: 'not_found',
-        error: `No subUrl in MainSkuInventory for part ${partSku} (parent ${parent.mainSku})`,
-        expandedFrom: shouldExpand ? parent.mainSku : null,
-      });
-      continue;
-    }
-
+    // Batch Input uses model#; subUrl is optional
     products.push({
       subSku: partSku,
       qtyRequested: alreadyPartLine
         ? lineQty
         : qtyForPart(partSku, lineQty, parent.quantity),
       mainSku: partRow?.mainSku || parent.mainSku,
-      subUrl,
+      subUrl: subUrl || null,
       status: 'found',
       error: null,
       expandedFrom: shouldExpand ? parent.mainSku : null,
@@ -266,8 +268,10 @@ export async function runStep2SearchProduct(opts = {}) {
   }
   result.products = [...merged.values()];
 
-  const found = result.products.filter((p) => p.status === 'found' && p.subUrl);
-  const allFound = result.products.length > 0 && result.products.every((p) => p.status === 'found' && p.subUrl);
+  // Found = resolvable model# (subUrl optional — Batch Input does not need it)
+  const found = result.products.filter((p) => p.status === 'found' && p.subSku);
+  const allFound =
+    result.products.length > 0 && result.products.every((p) => p.status === 'found' && p.subSku);
   result.success = allFound;
 
   console.log(
@@ -276,7 +280,7 @@ export async function runStep2SearchProduct(opts = {}) {
 
   if (!allFound) {
     result.error = result.products
-      .filter((p) => p.status !== 'found' || !p.subUrl)
+      .filter((p) => p.status !== 'found' || !p.subSku)
       .map((p) => `${p.subSku}: ${p.error || p.status}`)
       .join('; ');
   }

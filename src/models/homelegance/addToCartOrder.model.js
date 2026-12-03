@@ -253,6 +253,9 @@ export async function list({
         trackingNumbers: true,
         currentAction: true,
         errorMessage: true,
+        userId: true,
+        userEmail: true,
+        userName: true,
         addToCartStatus: true,
         placeOrderStatus: true,
         fetchPdfStatus: true,
@@ -273,6 +276,27 @@ export async function list({
   };
 }
 
+/** Normalize JWT / req.user into persisted actor columns. */
+export function actorFromReqUser(user) {
+  if (!user || typeof user !== 'object') {
+    return { userId: null, userEmail: null, userName: null };
+  }
+  const userId =
+    user.userId != null && String(user.userId).trim() !== ''
+      ? String(user.userId).trim()
+      : null;
+  const userEmail =
+    user.email != null && String(user.email).trim() !== ''
+      ? String(user.email).trim()
+      : null;
+  const userNameRaw = user.name || user.fullName || user.username || null;
+  const userName =
+    userNameRaw != null && String(userNameRaw).trim() !== ''
+      ? String(userNameRaw).trim()
+      : null;
+  return { userId, userEmail, userName };
+}
+
 export async function upsertPending({
   orderId,
   brand,
@@ -280,6 +304,7 @@ export async function upsertPending({
   orderJson = null,
   denorm = null,
   resetActionStatuses = true,
+  actor = null,
 }) {
   const cols = denorm || extractDenormFromOrderJson(orderJson);
   const base = {
@@ -294,6 +319,12 @@ export async function upsertPending({
     errorMessage: null,
     currentAction: null,
   };
+
+  if (actor && typeof actor === 'object') {
+    if (actor.userId != null) base.userId = String(actor.userId);
+    if (actor.userEmail != null) base.userEmail = String(actor.userEmail);
+    if (actor.userName != null) base.userName = String(actor.userName);
+  }
 
   const create = {
     orderId: String(orderId),
@@ -316,7 +347,7 @@ export async function upsertPending({
   });
 }
 
-export async function markActionRunning(orderId, action) {
+export async function markActionRunning(orderId, action, actor = null) {
   const data = {
     currentAction: String(action),
     errorMessage: null,
@@ -324,6 +355,12 @@ export async function markActionRunning(orderId, action) {
   if (action === 'place_order') data.placeOrderStatus = 'running';
   else if (action === 'fetch_pdf') data.fetchPdfStatus = 'running';
   else data.addToCartStatus = 'running';
+
+  if (actor && typeof actor === 'object') {
+    if (actor.userId != null) data.userId = String(actor.userId);
+    if (actor.userEmail != null) data.userEmail = String(actor.userEmail);
+    if (actor.userName != null) data.userName = String(actor.userName);
+  }
 
   return prisma.addToCartOrder.update({
     where: { orderId: String(orderId) },
@@ -446,6 +483,7 @@ export default {
   stringifyJsonField,
   extractDenormFromOrderJson,
   deriveLegacyStatus,
+  actorFromReqUser,
   findByOrderId,
   findByOrderIds,
   deleteByCreatedAtRange,

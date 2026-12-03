@@ -23,6 +23,11 @@ model AddToCartOrder {
   currentAction    String?  @map("current_action")
   errorMessage     String?  @map("error_message")
 
+  /** Last actor who ran any of add_to_cart / place_order / fetch_pdf */
+  userId           String?  @map("user_id")
+  userEmail        String?  @map("user_email")
+  userName         String?  @map("user_name")
+
   addToCartJson    String?  @map("add_to_cart_json")
   placeOrderJson   String?  @map("place_order_json")
   fetchPdfJson     String?  @map("fetch_pdf_json")
@@ -38,6 +43,8 @@ model AddToCartOrder {
   @@index([marketplace])
   @@index([mpn])
   @@index([sku])
+  @@index([userId])
+  @@index([userEmail])
   @@index([addToCartStatus])
   @@index([placeOrderStatus])
   @@index([fetchPdfStatus])

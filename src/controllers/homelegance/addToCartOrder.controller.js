@@ -304,7 +304,7 @@ async function processJob(orderId) {
       return;
     }
 
-    await AddToCartOrderModel.markActionRunning(orderId, action);
+    await AddToCartOrderModel.markActionRunning(orderId, action, opts.actor || null);
 
     const result = await runSteps({
       orderJson,
@@ -385,6 +385,9 @@ function serializeCartRowMinimal(data) {
     addedToCart: data.addToCartStatus === 'success',
     status: legacyStatus,
     errorMessage: data.errorMessage,
+    userId: data.userId ?? null,
+    userEmail: data.userEmail ?? null,
+    userName: data.userName ?? null,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
@@ -583,6 +586,7 @@ export async function addToCart(req, res) {
     if (stopBeforeConfirm) dryRun = false;
     const action = stopBeforeConfirm ? 'place_order' : actionPeek;
 
+    const actor = AddToCartOrderModel.actorFromReqUser(req.user);
     const denorm = AddToCartOrderModel.extractDenormFromOrderJson(body.orderJson);
     const row = await AddToCartOrderModel.upsertPending({
       orderId,
@@ -591,6 +595,7 @@ export async function addToCart(req, res) {
       orderJson: body.orderJson,
       denorm,
       resetActionStatuses: false,
+      actor,
     });
 
     jobOptions.set(orderId, {
@@ -601,6 +606,7 @@ export async function addToCart(req, res) {
       orderJson: body.orderJson,
       brand: String(body.brand).trim(),
       marketplace: String(body.marketplace).trim(),
+      actor,
     });
 
     setImmediate(() => {
@@ -655,6 +661,7 @@ export async function fetchOrderPdf(req, res) {
         : { orderNo: orderId };
     if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
 
+    const actor = AddToCartOrderModel.actorFromReqUser(req.user);
     let row = null;
     try {
       row = await AddToCartOrderModel.findByOrderId(orderId);
@@ -665,6 +672,7 @@ export async function fetchOrderPdf(req, res) {
           marketplace,
           orderJson,
           denorm: AddToCartOrderModel.extractDenormFromOrderJson(orderJson),
+          actor,
         });
       }
     } catch (dbErr) {
@@ -703,7 +711,7 @@ export async function fetchOrderPdf(req, res) {
     runningJobs.add(orderId);
     try {
       if (row) {
-        await AddToCartOrderModel.markActionRunning(orderId, 'fetch_pdf');
+        await AddToCartOrderModel.markActionRunning(orderId, 'fetch_pdf', actor);
       }
     } catch (_) {
       /* ignore */

@@ -29,6 +29,28 @@ if (!nodeDbUrl) {
   );
 }
 
+export async function healthCheckNodeDb() {
+  const url = nodeDbUrl || process.env.DATABASE_URL || '';
+  try {
+    const rows = await nodePrisma.$queryRaw`SELECT current_database() AS db`;
+    const db = Array.isArray(rows) ? rows[0]?.db : rows?.db;
+    return {
+      status: 'connected',
+      db: db || 'unknown',
+      configured: Boolean(nodeDbUrl),
+      url,
+    };
+  } catch (error) {
+    return {
+      status: 'failed',
+      db: null,
+      configured: Boolean(nodeDbUrl),
+      url,
+      error: error.message,
+    };
+  }
+}
+
 export async function disconnectNodeDb() {
   await nodePrisma.$disconnect();
 }

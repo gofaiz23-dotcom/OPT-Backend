@@ -1,5 +1,5 @@
 /**
- * Contabo / S3-compatible uploads for order docs.
+ * Homelegance Contabo / S3-compatible uploads for order docs.
  *
  * Layout:
  *   order_downloads/{brand}/{orderId}/purchase_docs/{file}
@@ -50,6 +50,21 @@ function getClient() {
 
 export function isS3Configured() {
   return Boolean(getClient());
+}
+
+/** Safe startup summary (no secrets). */
+export function getS3StartupInfo() {
+  const parsed = parseUploadPath();
+  const hasKeys = Boolean(env('AWS_ACCESS_KEY_ID') && env('AWS_SECRET_ACCESS_KEY'));
+  if (!parsed || !hasKeys) {
+    return { connected: false, endpoint: null, bucket: null, region: null };
+  }
+  return {
+    connected: true,
+    endpoint: parsed.endpoint,
+    bucket: parsed.bucket,
+    region: env('S3_REGION', 'usc1'),
+  };
 }
 
 export function sanitizePathSegment(value, fallback = 'Unknown') {

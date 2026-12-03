@@ -373,6 +373,49 @@ export async function markActionRunning(orderId, action, actor = null) {
 }
 
 /**
+ * Atomic claim: set action to running only if no action is already running.
+ * Blocks multi-user / double-click for the same orderId.
+ * @returns {Promise<{ claimed: boolean, row: object|null }>}
+ */
+export async function tryClaimOrderJob(orderId, action, actor = null) {
+  const id = String(orderId || '').trim();
+  if (!id) return { claimed: false, row: null };
+
+  const data = {
+    currentAction: String(action || 'add_to_cart'),
+    errorMessage: null,
+  };
+  if (action === 'place_order') data.placeOrderStatus = 'running';
+  else if (action === 'fetch_pdf') data.fetchPdfStatus = 'running';
+  else data.addToCartStatus = 'running';
+
+  if (actor && typeof actor === 'object') {
+    if (actor.userId != null) data.userId = String(actor.userId);
+    if (actor.userEmail != null) data.userEmail = String(actor.userEmail);
+    if (actor.userName != null) data.userName = String(actor.userName);
+  }
+
+  const result = await prisma.addToCartOrder.updateMany({
+    where: {
+      orderId: id,
+      AND: [
+        { addToCartStatus: { not: 'running' } },
+        { placeOrderStatus: { not: 'running' } },
+        { fetchPdfStatus: { not: 'running' } },
+      ],
+    },
+    data,
+  });
+
+  if (result.count !== 1) {
+    const row = await findByOrderId(id);
+    return { claimed: false, row };
+  }
+  const row = await findByOrderId(id);
+  return { claimed: true, row };
+}
+
+/**
  * Persist one action result (success or mid-fail).
  * @param {'add_to_cart'|'place_order'|'fetch_pdf'} action
  */
@@ -495,6 +538,7 @@ export default {
   list,
   upsertPending,
   markActionRunning,
+  tryClaimOrderJob,
   markActionResult,
   markAdding,
   markResult,

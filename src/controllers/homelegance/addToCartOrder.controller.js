@@ -365,6 +365,32 @@ function addToCartFromRow(row) {
   return null;
 }
 
+/** Minimal row for list table — no big TEXT JSON blobs. */
+function serializeCartRowMinimal(data) {
+  const legacyStatus = AddToCartOrderModel.deriveLegacyStatus(data);
+  return {
+    orderId: data.orderId,
+    brand: data.brand,
+    marketplace: data.marketplace,
+    mpn: data.mpn,
+    sku: data.sku,
+    isCombo: Boolean(data.isCombo),
+    warehouses: data.warehouses || [],
+    carriers: data.carriers || [],
+    trackingNumbers: data.trackingNumbers || [],
+    currentAction: data.currentAction,
+    addToCartStatus: data.addToCartStatus,
+    placeOrderStatus: data.placeOrderStatus,
+    fetchPdfStatus: data.fetchPdfStatus,
+    addedToCart: data.addToCartStatus === 'success',
+    status: legacyStatus,
+    errorMessage: data.errorMessage,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
+/** Full row for GET by orderId / job responses. */
 function serializeCartRow(data) {
   const legacyStatus = AddToCartOrderModel.deriveLegacyStatus(data);
   const cartItems =
@@ -375,35 +401,18 @@ function serializeCartRow(data) {
   const addToCart = addToCartFromRow(data);
 
   return {
-    orderId: data.orderId,
-    brand: data.brand,
-    marketplace: data.marketplace,
-    mpn: data.mpn,
-    sku: data.sku,
-    isCombo: data.isCombo,
-    warehouses: data.warehouses || [],
-    carriers: data.carriers || [],
-    trackingNumbers: data.trackingNumbers || [],
-    currentAction: data.currentAction,
-    addToCartStatus: data.addToCartStatus,
-    placeOrderStatus: data.placeOrderStatus,
-    fetchPdfStatus: data.fetchPdfStatus,
+    ...serializeCartRowMinimal(data),
+    status: legacyStatus,
     addToCartJson: AddToCartOrderModel.parseJsonField(data.addToCartJson, null),
     placeOrderJson: AddToCartOrderModel.parseJsonField(data.placeOrderJson, null),
     fetchPdfJson: AddToCartOrderModel.parseJsonField(data.fetchPdfJson, null),
-    // Legacy fields for existing frontend
-    addedToCart: data.addToCartStatus === 'success',
-    status: legacyStatus,
     cartItems,
-    errorMessage: data.errorMessage,
     listingJson: null,
     orderJson: {
       orderNo: data.orderId,
       homeleganceOrder: hl,
       addToCart,
     },
-    createdAt: data.createdAt,
-    updatedAt: data.updatedAt,
   };
 }
 
@@ -446,13 +455,43 @@ export async function listCartOrders(req, res) {
       page,
       limit,
       totalPages,
-      data: rows.map((r) => serializeCartRow(r)),
+      data: rows.map((r) => serializeCartRowMinimal(r)),
     });
   } catch (error) {
     return res.status(error.status || 500).json({
       success: false,
       error: error.message || 'Failed to list cart orders',
       code: error.code || 'LIST_CART_ERROR',
+    });
+  }
+}
+
+/** DELETE /api/homelegance/add-to-cart?startDate=&endDate= — SUPER_ADMIN only */
+export async function deleteCartOrdersByDateRange(req, res) {
+  try {
+    const startDate = String(req.query.startDate || req.query.start_date || '').trim();
+    const endDate = String(req.query.endDate || req.query.end_date || '').trim();
+    if (!startDate || !endDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'startDate and endDate are required (YYYY-MM-DD)',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const result = await AddToCartOrderModel.deleteByCreatedAtRange(startDate, endDate);
+    return res.json({
+      success: true,
+      deleted: result.count,
+      startDate: result.startDate,
+      endDate: result.endDate,
+      message: `Deleted ${result.count} AddToCartOrder row(s)`,
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to delete by date range',
+      code: error.code || 'DELETE_BY_DATE_ERROR',
     });
   }
 }

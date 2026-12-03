@@ -239,6 +239,26 @@ export async function list({
       orderBy: { createdAt: 'desc' },
       take: pageSize,
       skip: offset,
+      // Skip heavy TEXT JSON columns for fast list
+      select: {
+        id: true,
+        orderId: true,
+        brand: true,
+        marketplace: true,
+        mpn: true,
+        sku: true,
+        isCombo: true,
+        warehouses: true,
+        carriers: true,
+        trackingNumbers: true,
+        currentAction: true,
+        errorMessage: true,
+        addToCartStatus: true,
+        placeOrderStatus: true,
+        fetchPdfStatus: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     }),
     prisma.addToCartOrder.count({ where }),
   ]);
@@ -367,6 +387,37 @@ export async function markActionResult(
   });
 }
 
+/**
+ * Delete rows whose createdAt is within [startDate, endDate] (inclusive calendar days, UTC day bounds).
+ * @returns {{ count: number }}
+ */
+export async function deleteByCreatedAtRange(startDate, endDate) {
+  const start = String(startDate || '').trim();
+  const end = String(endDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    const err = new Error('startDate and endDate must be YYYY-MM-DD');
+    err.status = 400;
+    err.code = 'VALIDATION_ERROR';
+    throw err;
+  }
+  if (start > end) {
+    const err = new Error('startDate must be on or before endDate');
+    err.status = 400;
+    err.code = 'VALIDATION_ERROR';
+    throw err;
+  }
+
+  const gte = new Date(`${start}T00:00:00.000Z`);
+  const lte = new Date(`${end}T23:59:59.999Z`);
+
+  const result = await prisma.addToCartOrder.deleteMany({
+    where: {
+      createdAt: { gte, lte },
+    },
+  });
+  return { count: result.count || 0, startDate: start, endDate: end };
+}
+
 /** @deprecated use markActionRunning / markActionResult */
 export async function markAdding(orderId) {
   return markActionRunning(orderId, 'add_to_cart');
@@ -397,6 +448,7 @@ export default {
   deriveLegacyStatus,
   findByOrderId,
   findByOrderIds,
+  deleteByCreatedAtRange,
   findById,
   list,
   upsertPending,

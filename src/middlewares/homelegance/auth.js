@@ -4,5 +4,6 @@
 export {
   authenticateJwtOrInternalApiKey,
   authenticateToken,
+  requireSuperAdmin,
   INTERNAL_SERVICE_ROLE,
 } from '../auth.js';

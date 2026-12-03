@@ -1,4 +1,5 @@
 import AddToCartOrderModel from '../../models/homelegance/addToCartOrder.model.js';
+import { resolveQueueJobPayload } from '../../models/homelegance/orderQueue.model.js';
 import { mergeCartIntoOrderJson } from '../../utils/homelegance/mergeCartIntoOrderJson.js';
 import { closeBrowserSession, runStep1Login } from '../../services/homelegance/step_1_login.service.js';
 import { runStep2SearchProduct } from '../../services/homelegance/step_2_search_product.service.js';
@@ -13,17 +14,10 @@ const runningJobs = new Set();
 /** orderId → { dryRun, action, stopBeforeConfirm, listingJson, orderJson, brand, marketplace } */
 const jobOptions = new Map();
 
+/** Minimal body: orderId required; brand/marketplace default; order/listing loaded from order_queue. */
 function validatePayload(body) {
   const errors = [];
   if (!body?.orderId || !String(body.orderId).trim()) errors.push('orderId is required');
-  if (!body?.brand || !String(body.brand).trim()) errors.push('brand is required');
-  if (!body?.marketplace || !String(body.marketplace).trim()) errors.push('marketplace is required');
-  if (body?.listingJson == null || typeof body.listingJson !== 'object') {
-    errors.push('listingJson is required (object)');
-  }
-  if (body?.orderJson == null || typeof body.orderJson !== 'object') {
-    errors.push('orderJson is required (object)');
-  }
   if (body?.action != null) {
     const a = String(body.action).trim();
     if (a !== 'add_to_cart' && a !== 'place_order') {
@@ -31,6 +25,26 @@ function validatePayload(body) {
     }
   }
   return errors;
+}
+
+function denormFromQueuePayload(payload) {
+  const d = payload?.denorm || {};
+  const fromOrder = AddToCartOrderModel.extractDenormFromOrderJson(payload?.orderJson);
+  return {
+    mpn: d.mpn ?? fromOrder.mpn ?? null,
+    sku: d.sku ?? fromOrder.sku ?? null,
+    isCombo: d.isCombo != null ? Boolean(d.isCombo) : Boolean(fromOrder.isCombo),
+    warehouses:
+      Array.isArray(d.warehouses) && d.warehouses.length
+        ? d.warehouses
+        : fromOrder.warehouses || [],
+    carriers:
+      Array.isArray(d.carriers) && d.carriers.length ? d.carriers : fromOrder.carriers || [],
+    trackingNumbers:
+      Array.isArray(d.trackingNumbers) && d.trackingNumbers.length
+        ? d.trackingNumbers
+        : fromOrder.trackingNumbers || [],
+  };
 }
 
 function resolveAction(raw) {
@@ -587,25 +601,52 @@ export async function addToCart(req, res) {
     const action = stopBeforeConfirm ? 'place_order' : actionPeek;
 
     const actor = AddToCartOrderModel.actorFromReqUser(req.user);
-    const denorm = AddToCartOrderModel.extractDenormFromOrderJson(body.orderJson);
+    const brand = String(body.brand || 'Homelegance').trim() || 'Homelegance';
+    const marketplace = String(body.marketplace || 'Giga').trim() || 'Giga';
+
+    // Load orderJson + listingJson from order_queue (body overrides optional)
+    const queuePayload = await resolveQueueJobPayload({
+      orderId,
+      brand,
+      marketplace,
+      orderJsonOverride:
+        body.orderJson && typeof body.orderJson === 'object' ? body.orderJson : null,
+      listingJsonOverride:
+        body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : null,
+    });
+    const denorm = denormFromQueuePayload(queuePayload);
+
+    const previousActionStatus =
+      action === 'place_order'
+        ? existing?.placeOrderStatus || null
+        : existing?.addToCartStatus || null;
+    const retriedAfterFail = String(previousActionStatus || '').toLowerCase() === 'failed';
+
     const row = await AddToCartOrderModel.upsertPending({
       orderId,
-      brand: String(body.brand).trim(),
-      marketplace: String(body.marketplace).trim(),
-      orderJson: body.orderJson,
+      brand: queuePayload.brand,
+      marketplace: queuePayload.marketplace,
+      orderJson: queuePayload.orderJson,
       denorm,
       resetActionStatuses: false,
       actor,
     });
 
+    // Immediately mark this action running so a re-run after fail shows new state (not stale failed)
+    try {
+      await AddToCartOrderModel.markActionRunning(orderId, action, actor);
+    } catch (_) {
+      /* ignore — processJob will set running again */
+    }
+
     jobOptions.set(orderId, {
       dryRun,
       action,
       stopBeforeConfirm,
-      listingJson: body.listingJson,
-      orderJson: body.orderJson,
-      brand: String(body.brand).trim(),
-      marketplace: String(body.marketplace).trim(),
+      listingJson: queuePayload.listingJson,
+      orderJson: queuePayload.orderJson,
+      brand: queuePayload.brand,
+      marketplace: queuePayload.marketplace,
       actor,
     });
 
@@ -621,15 +662,24 @@ export async function addToCart(req, res) {
         ? 'Place order'
         : 'Add to cart only';
 
+    const baseMsg = dryRun
+      ? `Dry-run queued — ${actionLabel}`
+      : `Live job started — ${actionLabel}`;
+    const message = retriedAfterFail
+      ? `Re-run after previous failure — ${baseMsg}. Final success/fail will update this order.`
+      : `${baseMsg}. Final success/fail will update this order.`;
+
+    const fresh = await AddToCartOrderModel.findByOrderId(orderId).catch(() => row);
+
     return res.status(202).json({
       success: true,
       queued: true,
       dryRun,
       action,
-      message: dryRun
-        ? `Dry-run queued — ${actionLabel}`
-        : `Live job started — ${actionLabel}`,
-      data: serializeCartRow(row),
+      retriedAfterFail,
+      previousActionStatus: previousActionStatus || null,
+      message,
+      data: serializeCartRow(fresh || row),
     });
   } catch (error) {
     console.error('[Homelegance] addToCart error:', error);
@@ -653,31 +703,59 @@ export async function fetchOrderPdf(req, res) {
     }
 
     const body = req.body || {};
-    const marketplace = String(body.marketplace || 'Giga').trim();
-    const brand = String(body.brand || 'Homelegance').trim();
-    const orderJson =
-      body.orderJson && typeof body.orderJson === 'object'
-        ? body.orderJson
-        : { orderNo: orderId };
-    if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
+    const marketplace = String(body.marketplace || 'Giga').trim() || 'Giga';
+    const brand = String(body.brand || 'Homelegance').trim() || 'Homelegance';
 
     const actor = AddToCartOrderModel.actorFromReqUser(req.user);
-    let row = null;
+    let queuePayload = null;
     try {
-      row = await AddToCartOrderModel.findByOrderId(orderId);
-      if (!row) {
-        row = await AddToCartOrderModel.upsertPending({
+      queuePayload = await resolveQueueJobPayload({
+        orderId,
+        brand,
+        marketplace,
+        orderJsonOverride:
+          body.orderJson && typeof body.orderJson === 'object' ? body.orderJson : null,
+        listingJsonOverride:
+          body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : null,
+      });
+    } catch (queueErr) {
+      if (queueErr?.status === 404 && body.orderJson && typeof body.orderJson === 'object') {
+        queuePayload = {
           orderId,
           brand,
           marketplace,
+          orderJson: body.orderJson,
+          listingJson: body.listingJson || { brand },
+          denorm: AddToCartOrderModel.extractDenormFromOrderJson(body.orderJson),
+        };
+      } else {
+        throw queueErr;
+      }
+    }
+
+    const orderJson = queuePayload.orderJson || { orderNo: orderId };
+    if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
+
+    let row = null;
+    let previousPdfStatus = null;
+    let retriedAfterFail = false;
+    try {
+      row = await AddToCartOrderModel.findByOrderId(orderId);
+      previousPdfStatus = row?.fetchPdfStatus || null;
+      retriedAfterFail = String(previousPdfStatus || '').toLowerCase() === 'failed';
+      if (!row) {
+        row = await AddToCartOrderModel.upsertPending({
+          orderId,
+          brand: queuePayload.brand,
+          marketplace: queuePayload.marketplace,
           orderJson,
-          denorm: AddToCartOrderModel.extractDenormFromOrderJson(orderJson),
+          denorm: denormFromQueuePayload(queuePayload),
           actor,
         });
       }
     } catch (dbErr) {
       console.warn(
-        '[Homelegance] DB unavailable for fetch-pdf — continuing with body orderJson:',
+        '[Homelegance] DB unavailable for fetch-pdf — continuing with queue/body orderJson:',
         dbErr?.message || dbErr
       );
     }
@@ -756,6 +834,11 @@ export async function fetchOrderPdf(req, res) {
         code: 'PDF_FETCH_FAILED',
         purchaseOrder: failPayload.purchaseOrder,
         salesOrder: failPayload.salesOrder,
+        retriedAfterFail,
+        previousActionStatus: previousPdfStatus,
+        message: retriedAfterFail
+          ? `Re-run after previous PDF failure — still failed: ${failPayload.error}`
+          : failPayload.error,
       });
     }
 
@@ -812,6 +895,11 @@ export async function fetchOrderPdf(req, res) {
       purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
       salesOrder: fetchResult.salesOrder || null,
       bytes: responseBuffer?.length || null,
+      retriedAfterFail,
+      previousActionStatus: previousPdfStatus,
+      message: retriedAfterFail
+        ? 'Re-run after previous PDF failure — now success (stored in S3)'
+        : 'Sales order PDF stored in S3',
     });
   } catch (error) {
     console.error('[Homelegance] fetchOrderPdf error:', error);
@@ -836,6 +924,7 @@ export async function fetchOrderPdf(req, res) {
       success: false,
       error: error.message || 'Failed to fetch PDF',
       code: error.code || 'PDF_FETCH_ERROR',
+      message: error.message || 'Failed to fetch PDF',
     });
   }
 }

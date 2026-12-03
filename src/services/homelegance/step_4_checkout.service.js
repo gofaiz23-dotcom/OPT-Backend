@@ -1922,42 +1922,10 @@ export async function runStep4Checkout(opts = {}) {
     stepsLog.push({ surchargeFeeOkAfterConfirm: surchargeAfterConfirm });
     await clickVisibleButton(page, ['OK', 'Ok'], { timeoutMs: 2500 }).catch(() => {});
 
-    // Identify our order by Purchase Order # (= shipping.po we filled) → Save as PDF
+    // PDF is a separate action (Get sales order PDF). Place order stops after confirm.
     const poForPdf = shipping?.po || null;
-    let pdfDocs = [];
-    let openOrdersPdf = null;
-    if (poForPdf) {
-      const orderIdForPdf = String(
-        orderJson?.orderNo || orderJson?.order_no || poForPdf.replace(/^[A-Z]+-/, '') || ''
-      ).trim();
-      openOrdersPdf = await downloadPdfViaOpenOrders(page, poForPdf, {
-        orderId: orderIdForPdf,
-        brand: 'Homelegance',
-        marketplace,
-      });
-      stepsLog.push({
-        openOrdersPdf: {
-          ok: openOrdersPdf.ok,
-          salesOrder: openOrdersPdf.salesOrder || null,
-          purchaseOrder: openOrdersPdf.purchaseOrder || poForPdf,
-          s3: (openOrdersPdf.docs || []).map((d) => d.relativePath || d.url).filter(Boolean),
-          error: openOrdersPdf.error || null,
-        },
-      });
-      pdfDocs = openOrdersPdf.docs || [];
-    }
-
-    // Fallback if Open Orders path missed the file
-    if (!pdfDocs.length) {
-      const fallback = await captureOrderPdf(page, {
-        orderNo: poForPdf,
-        orderId: orderIdForPdf,
-        brand: 'Homelegance',
-        marketplace,
-      });
-      pdfDocs = fallback;
-      stepsLog.push({ pdfFallback: fallback.length });
-    }
+    const pdfDocs = [];
+    const openOrdersPdf = null;
 
     const summary = await scrapeCheckoutSummary(page);
     const bodyText = await page.locator('body').innerText().catch(() => '');

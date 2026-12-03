@@ -20,6 +20,68 @@ export function stringifyJsonField(value) {
   }
 }
 
+const DROPPED_JSON_KEYS = new Set([
+  '_buffer',
+  'subUrl',
+  'loginUrl',
+  'finalUrl',
+  'salesOrder2Url',
+  'selectable',
+]);
+
+function isVendorPageUrl(value) {
+  if (typeof value !== 'string') return false;
+  if (/\.pdf(\?|$)/i.test(value)) return false;
+  if (/contabostorage|amazonaws\.com|s3[.-]/i.test(value)) return false;
+  return /tablepageinit|shopla|\/login/i.test(value);
+}
+
+/**
+ * Stored action JSON: no PDF bytes, no vendor page URLs, no calendar day list,
+ * and no second copy of checkout inside a step.
+ */
+export function compactStoredJson(value, seen = new WeakSet()) {
+  if (value == null || typeof value !== 'object') return value;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) return undefined;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => compactStoredJson(item, seen))
+      .filter((item) => item !== undefined);
+  }
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (DROPPED_JSON_KEYS.has(key)) continue;
+    if (child && child.type === 'Buffer' && Array.isArray(child.data)) continue;
+    if (key === 'url' && isVendorPageUrl(child)) continue;
+    out[key] = compactStoredJson(child, seen);
+  }
+  if (out.checkout && Array.isArray(out.steps)) {
+    out.steps = out.steps.map((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return step;
+      const next = { ...step };
+      delete next.checkout;
+      delete next.products;
+      delete next.cartItems;
+      return next;
+    });
+  }
+  if (out.checkout && Array.isArray(out.checkout.steps)) {
+    out.checkout.steps = out.checkout.steps.filter((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
+      const keys = Object.keys(step);
+      return !(keys.length === 1 && keys[0] === 'shipping');
+    });
+  }
+  return out;
+}
+
+/** Drop PDF file bytes before a JSON column is written. The file stays on S3. */
+export function omitStoredFileBytes(value, seen = new WeakSet()) {
+  return compactStoredJson(value, seen);
+}
+
 function uniqueStrings(values = []) {
   const out = [];
   const seen = new Set();
@@ -444,7 +506,7 @@ export async function markActionResult(
     errorMessage: errorMessage || null,
   };
 
-  const payload = stringifyJsonField(json);
+  const payload = stringifyJsonField(compactStoredJson(json));
 
   if (action === 'place_order') {
     data.placeOrderStatus = String(status);

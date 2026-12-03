@@ -43,6 +43,9 @@ function denormFromQueuePayload(payload) {
   return {
     mpn: d.mpn ?? fromOrder.mpn ?? null,
     sku: d.sku ?? fromOrder.sku ?? null,
+    accountId: d.accountId ?? fromOrder.accountId ?? payload?.accountId ?? null,
+    shipTypes: d.shipTypes ?? fromOrder.shipTypes ?? null,
+    packType: d.packType ?? fromOrder.packType ?? null,
     isCombo: d.isCombo != null ? Boolean(d.isCombo) : Boolean(fromOrder.isCombo),
     warehouses:
       Array.isArray(d.warehouses) && d.warehouses.length

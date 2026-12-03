@@ -90,9 +90,16 @@ export function extractDenormFromOrderJson(orderJson) {
     for (const t of oj.trackingNumbers) if (t) trackingNumbers.push(String(t));
   }
 
+  const accountId = oj.accountId ?? oj.account_id ?? null;
+  const shipTypes = oj.shipTypes ?? oj.ship_types ?? null;
+  const packType = oj.packType ?? oj.pack_type ?? null;
+
   return {
     mpn: uniqueStrings(mpns).join(', ') || null,
     sku: uniqueStrings(skus).join(', ') || null,
+    accountId: accountId != null && String(accountId).trim() !== '' ? String(accountId).trim() : null,
+    shipTypes: shipTypes != null && String(shipTypes).trim() !== '' ? String(shipTypes).trim() : null,
+    packType: packType != null && String(packType).trim() !== '' ? String(packType).trim() : null,
     isCombo: Boolean(isCombo || oj.isCombo),
     warehouses: uniqueStrings(warehouses),
     carriers: uniqueStrings(carriers),
@@ -254,7 +261,6 @@ export async function list({
         warehouses: true,
         carriers: true,
         trackingNumbers: true,
-        uploadDone: true,
         currentAction: true,
         errorMessage: true,
         userId: true,
@@ -316,6 +322,9 @@ export async function upsertPending({
     marketplace: String(marketplace),
     mpn: cols.mpn ?? null,
     sku: cols.sku ?? null,
+    accountId: cols.accountId != null && String(cols.accountId).trim() !== '' ? String(cols.accountId).trim() : null,
+    shipTypes: cols.shipTypes != null && String(cols.shipTypes).trim() !== '' ? String(cols.shipTypes).trim() : null,
+    packType: cols.packType != null && String(cols.packType).trim() !== '' ? String(cols.packType).trim() : null,
     isCombo: Boolean(cols.isCombo),
     warehouses: Array.isArray(cols.warehouses) ? cols.warehouses : [],
     carriers: Array.isArray(cols.carriers) ? cols.carriers : [],

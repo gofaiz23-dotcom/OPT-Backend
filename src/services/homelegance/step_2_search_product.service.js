@@ -7,10 +7,11 @@
  *
  * Flow:
  *   1) extractOrderLines (productCounts preferred)
- *   2) If line already from productCounts → resolve that part's own subUrl
- *   3) Else if inventory row has multiple sub_sku → expand to ALL parts,
- *      each with its own subUrl (fallback to parent subUrl)
- *   4) Else single-part row → use that subUrl
+ *   2) MainSkuInventory match
+ *   3) If row has multiple sub_sku + mainSku has * / collections → Batch Input
+ *      uses mainSku once (e.g. 5414-95*), not each part (5414-95, 5414-95B)
+ *   4) Else if line from productCounts → that part's model
+ *   5) Else if multi sub_sku → expand parts; else single-part row
  */
 import nodePrisma from '../../config/nodeDatabase.js';
 import { getBrandName } from '../../config/homelegance/settings.js';
@@ -175,6 +176,29 @@ async function resolveLineToProducts(line, brandName) {
   const subList = Array.isArray(parent.subSku)
     ? parent.subSku.map((s) => String(s || '').trim()).filter(Boolean)
     : [];
+  const mainSku = String(parent.mainSku || '').trim();
+  const types = String(parent.types || '').toLowerCase();
+  // Multi-sub collections (e.g. mainSku "5414-95*", types "collections"):
+  // Homelegance Create Orders Batch Input uses the starred main model once — not each part.
+  const isMultiPartSet =
+    subList.length > 1 &&
+    (mainSku.includes('*') || types.includes('collection'));
+
+  if (isMultiPartSet && mainSku) {
+    return [
+      {
+        subSku: mainSku,
+        qtyRequested: lineQty,
+        mainSku,
+        subUrl: parent.subUrl || parent.mainUrl || null,
+        status: 'found',
+        error: null,
+        expandedFrom: mainSku,
+        parts: subList,
+        note: 'Multi-sub MainSkuInventory row — Batch Input uses mainSku',
+      },
+    ];
+  }
 
   // productCounts already listed each part → do not expand siblings again
   const alreadyPartLine = Boolean(line.fromProductCounts);

@@ -738,11 +738,26 @@ async function scrapeCheckoutSummary(page) {
       const body = document.body?.innerText || '';
       const money = (re) => {
         const m = body.match(re);
-        return m ? m[1] : null;
+        return m ? m[1].replace(/,/g, '') : null;
       };
+      const fromLabel = (label) => {
+        const re = new RegExp(
+          String(label).replace(/\s+/g, '\\s*') + '[:\\s]*\\$?\\s*([\\d,]+\\.\\d{2})',
+          'i'
+        );
+        const m = body.match(re);
+        return m ? m[1].replace(/,/g, '') : null;
+      };
+      const surchargeSpan = document.querySelector('.surcharge-fee-span')?.innerText || '';
+      const surchargeFromSpan = (surchargeSpan.match(/([\d,]+\.\d{2})/) || [])[1]?.replace(/,/g, '') || null;
       return {
-        totalPrice: money(/Total\s*Price[:\s]*\$?\s*([\d,]+\.?\d*)/i),
-        surchargeFee: money(/Surcharge\s*Fee[:\s]*\$?\s*([\d,]+\.?\d*)/i),
+        // Exact page amounts — no calc
+        totalPrice:
+          fromLabel('Total Price') || money(/Total\s*Price[:\s]*\$?\s*([\d,]+\.?\d*)/i),
+        surchargeFee:
+          surchargeFromSpan ||
+          fromLabel('Surcharge Fee') ||
+          money(/Surcharge\s*Fee[:\s]*\$?\s*([\d,]+\.?\d*)/i),
         url: location.href,
         snippet: body.replace(/\s+/g, ' ').trim().slice(0, 400),
       };
@@ -1975,8 +1990,10 @@ export async function runStep4Checkout(opts = {}) {
 }
 
 /**
- * Standalone: login → Open Orders → search Purchase Order # → Download column PDF (salesOrder2) → S3.
- * Used by the UI "Download brand PO PDF" button.
+ * Fetch sales order PDF from Open Orders → S3.
+ *
+ * - reuseSession=true (after place/cart in same job): use existing login — no re-login
+ * - reuseSession=false (PDF-only action): login → download → close
  */
 export async function runFetchSalesOrderPdf(opts = {}) {
   const orderJson = opts.orderJson || {};
@@ -1986,6 +2003,7 @@ export async function runFetchSalesOrderPdf(opts = {}) {
     opts.orderId || orderJson?.orderNo || orderJson?.order_no || ''
   ).trim();
   const po = resolvePurchaseOrder(orderJson, marketplace, opts.purchaseOrder);
+  const reuseSession = Boolean(opts.reuseSession);
 
   const result = {
     success: false,
@@ -1993,6 +2011,7 @@ export async function runFetchSalesOrderPdf(opts = {}) {
     salesOrder: null,
     pdfDocs: [],
     error: null,
+    reusedSession: false,
   };
 
   if (!po) {
@@ -2000,13 +2019,19 @@ export async function runFetchSalesOrderPdf(opts = {}) {
     return result;
   }
 
-  const login = await runStep1Login({ dryRun: false });
-  if (!login.success) {
-    result.error = login.error || 'Homelegance login failed';
-    return result;
+  let page = getBrowserSession().page;
+  if (reuseSession && page) {
+    result.reusedSession = true;
+    console.log('[Homelegance] fetch PDF — reusing browser session (no re-login)');
+  } else {
+    const login = await runStep1Login({ dryRun: false });
+    if (!login.success) {
+      result.error = login.error || 'Homelegance login failed';
+      return result;
+    }
+    page = getBrowserSession().page;
   }
 
-  const page = getBrowserSession().page;
   if (!page) {
     result.error = 'Browser page missing after login';
     await closeBrowserSession();
@@ -2027,6 +2052,7 @@ export async function runFetchSalesOrderPdf(opts = {}) {
       po,
       salesOrder: result.salesOrder,
       ok: result.success,
+      reusedSession: result.reusedSession,
       files: result.pdfDocs.map((d) => d.fileName),
       s3: result.pdfDocs.map((d) => d.relativePath || d.url).filter(Boolean),
     });

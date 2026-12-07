@@ -6,9 +6,13 @@
  *   2) Click **Batch Input** → paste MODEL + QTY lines → confirm
  *   3) Fallback: type into Model/Qty grid rows
  *   4) Handle back-order Yes dialogs if they appear
- *   5) Scrape prices from the grid; **Save Order** (checkout = step 4)
+ *   5) Scrape prices from the grid
+ *   6) If a grid row shows **Out of stock** → open product (subUrl / SKU search),
+ *      check Santa Fe Springs + Remote Warehouse Stock; proceed only if either has qty
+ *   7) **Save Order** (checkout = step 4)
  */
 import { getPageLoadMs, getSiteOrigin } from '../../config/homelegance/settings.js';
+import { absUrl } from '../../utils/homelegance/urls.js';
 import { getBrowserSession } from './step_1_login.service.js';
 
 /** Short settle waits (was 2.5–4s; that made Qty feel ~30s). */
@@ -652,7 +656,48 @@ async function scrapeGridLines(page) {
       const out = [];
       const seen = new Set();
 
-      const pushLine = (model, qtyRaw, unitPrice, description) => {
+      const parseMoney = (text) => {
+        const prices = [...String(text || '').matchAll(/([\d,]+\.\d{2})/g)].map((m) =>
+          parseFloat(m[1].replace(/,/g, ''))
+        );
+        return prices.length ? prices[prices.length - 1] : null;
+      };
+
+      const moneyLabeled = (text, label) => {
+        const re = new RegExp(
+          String(label).replace(/\s+/g, '\\s*') + '[:\\s]*\\$?\\s*([\\d,]+\\.\\d{2})',
+          'i'
+        );
+        const m = String(text || '').match(re);
+        return m ? parseFloat(m[1].replace(/,/g, '')) : null;
+      };
+
+      /**
+       * Read $.xx from a table cell.
+       * Skips display:none / visibility:hidden. Strikethrough (Original) still counts.
+       */
+      const visibleCellPrice = (td) => {
+        if (!td) return null;
+        for (const s of td.querySelectorAll('span')) {
+          const st = window.getComputedStyle(s);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          const p = parseMoney(s.textContent);
+          if (p != null) return p;
+        }
+        const raw = String(td.innerText || '').trim();
+        if (!raw) return null;
+        return parseMoney(raw);
+      };
+
+      const pushLine = (
+        model,
+        qtyRaw,
+        unitPrice,
+        totalPrice,
+        description,
+        outOfStock,
+        extra = {}
+      ) => {
         const subSku = String(model || '').trim();
         if (!subSku || /^(model|#)?$/i.test(subSku)) return;
         const qty = parseInt(String(qtyRaw ?? '0').replace(/[^\d]/g, ''), 10) || 0;
@@ -663,36 +708,128 @@ async function scrapeGridLines(page) {
         out.push({
           subSku,
           qtyAdded: qty,
+          // Charged unit = Promotional if shown, else Original — never SubTotal×qty
           unitPrice: unitPrice != null ? unitPrice : null,
-          totalPrice: unitPrice != null ? Number((unitPrice * qty).toFixed(2)) : null,
+          promotionalPrice: extra.promotionalPrice != null ? extra.promotionalPrice : null,
+          originalPrice: extra.originalPrice != null ? extra.originalPrice : null,
+          // Line total = Homelegance SubTotal column (exact)
+          totalPrice: totalPrice != null ? totalPrice : null,
           description: description || null,
+          outOfStock: Boolean(outOfStock),
         });
       };
 
-      const priceFrom = (text) => {
-        const prices = [...String(text || '').matchAll(/\$?\s*([\d,]+\.\d{2})/g)].map((m) =>
-          parseFloat(m[1].replace(/,/g, ''))
-        );
-        return prices.length ? prices[prices.length - 1] : null;
+      const headerRow =
+        document.querySelector(
+          '.el-table__header-wrapper tr.db-common-table-header, .el-table__header-wrapper tr, table thead tr'
+        ) || null;
+      const headers = headerRow
+        ? [...headerRow.querySelectorAll('th, td')].map((c) =>
+            String(c.innerText || c.textContent || '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .toLowerCase()
+          )
+        : [];
+
+      const colIndex = (...names) => {
+        for (const name of names) {
+          const i = headers.findIndex((h) => h.includes(name));
+          if (i >= 0) return i;
+        }
+        return -1;
       };
 
-      // Classic table rows
-      for (const row of document.querySelectorAll('table tbody tr, .el-table__body tr, .el-table__row')) {
-        const tds = [...row.querySelectorAll('td')];
+      // Headers: … Promotional Price($) | Original Price($) | … | SubTotal($)
+      const idxPromo = colIndex('promotional price', 'promotional', 'promo');
+      const idxOriginal = colIndex('original price', 'original');
+      const idxSubtotal = colIndex('subtotal', 'sub total');
+      const idxDesc = colIndex('description');
+
+      // Main body only — fixed-column clones duplicate rows and confuse price scraping
+      let rows = [
+        ...document.querySelectorAll(
+          '.unsubmitted-table .el-table__body-wrapper:not(.el-table__fixed-body-wrapper) tr.el-table__row, .el-table__body-wrapper:not(.el-table__fixed-body-wrapper) .el-table__body tr'
+        ),
+      ];
+      if (!rows.length) {
+        rows = [...document.querySelectorAll('table tbody tr, .el-table__body tr')].filter(
+          (tr) => !tr.closest('.el-table__fixed')
+        );
+      }
+
+      for (const row of rows) {
+        if (row.closest('.el-table__fixed')) continue;
+        const tds = [...row.querySelectorAll(':scope > td')];
         if (!tds.length) continue;
         const inputs = [...row.querySelectorAll('input')].filter(
           (i) => i.type !== 'checkbox' && i.type !== 'hidden' && i.type !== 'radio'
         );
         const model =
           (inputs[0] && String(inputs[0].value || '').trim()) ||
-          (tds[1]?.innerText || tds[2]?.innerText || '').trim();
+          (tds[2]?.querySelector('input')
+            ? String(tds[2].querySelector('input').value || '').trim()
+            : '') ||
+          '';
         const qtyRaw =
           (inputs[1] && inputs[1].value) ||
-          (tds.find((td) => /qty|quantity/i.test(td.getAttribute('class') || ''))?.querySelector('input')
-            ?.value) ||
+          (tds[3]?.querySelector('input') && tds[3].querySelector('input').value) ||
           inputs.find((i, idx) => idx > 0)?.value ||
           '';
-        pushLine(model, qtyRaw, priceFrom(row.innerText), (tds[4]?.innerText || '').trim());
+
+        // Exact column scrapes — Promotional wins over Original when present
+        let promotionalPrice = idxPromo >= 0 ? visibleCellPrice(tds[idxPromo]) : null;
+        let originalPrice = idxOriginal >= 0 ? visibleCellPrice(tds[idxOriginal]) : null;
+        let scrapedSubtotal = idxSubtotal >= 0 ? visibleCellPrice(tds[idxSubtotal]) : null;
+
+        // Always collect $.xx cells so we can fill promo/original even if headers misalign
+        const cellPrices = tds
+          .map((td) => visibleCellPrice(td))
+          .filter((p) => p != null);
+        if (scrapedSubtotal == null && cellPrices.length) {
+          scrapedSubtotal = cellPrices[cellPrices.length - 1];
+        }
+        // Money cells before last (SubTotal): [promo?, original] — do NOT drop promo when it equals SubTotal
+        const beforeSub = cellPrices.length >= 1 ? cellPrices.slice(0, -1) : [];
+        // If column scrape missed promo/original, infer from those cells
+        if (promotionalPrice == null && originalPrice == null && beforeSub.length >= 2) {
+          const a = beforeSub[beforeSub.length - 2];
+          const b = beforeSub[beforeSub.length - 1];
+          promotionalPrice = Math.min(a, b);
+          originalPrice = Math.max(a, b);
+          // Same value twice → not a real promo
+          if (Math.abs(promotionalPrice - originalPrice) < 0.001) promotionalPrice = null;
+        } else if (originalPrice == null && beforeSub.length === 1) {
+          originalPrice = beforeSub[0];
+        } else if (originalPrice == null && beforeSub.length >= 2) {
+          const pair = beforeSub.slice(-2);
+          originalPrice = Math.max(...pair);
+          if (promotionalPrice == null) {
+            const lo = Math.min(...pair);
+            if (Math.abs(lo - originalPrice) > 0.001) promotionalPrice = lo;
+          }
+        } else if (promotionalPrice == null && originalPrice != null && beforeSub.length >= 2) {
+          const lo = Math.min(...beforeSub.slice(-2));
+          if (Math.abs(lo - originalPrice) > 0.001) promotionalPrice = lo;
+        }
+
+        // Charged unit = promo if shown, else original (never SubTotal×qty)
+        let unitPrice = promotionalPrice != null ? promotionalPrice : originalPrice;
+        if (unitPrice == null && beforeSub.length) {
+          unitPrice = beforeSub[beforeSub.length - 1];
+        }
+
+        const description =
+          (idxDesc >= 0 ? String(tds[idxDesc]?.innerText || '').trim() : '') ||
+          String(tds[4]?.innerText || '').trim() ||
+          null;
+        const rowText = String(row.innerText || '');
+        const outOfStock = /out\s*of\s*stock/i.test(rowText);
+
+        pushLine(model, qtyRaw, unitPrice, scrapedSubtotal, description, outOfStock, {
+          promotionalPrice,
+          originalPrice,
+        });
       }
 
       // Fallback: any Model-looking input with a following Qty input
@@ -701,7 +838,8 @@ async function scrapeGridLines(page) {
           i.type !== 'checkbox' &&
           i.type !== 'hidden' &&
           i.type !== 'radio' &&
-          i.offsetParent !== null
+          i.offsetParent !== null &&
+          !i.closest('.el-table__fixed')
       );
       for (let i = 0; i < allInputs.length; i++) {
         const val = String(allInputs[i].value || '').trim();
@@ -710,12 +848,35 @@ async function scrapeGridLines(page) {
         if (/^(qty|quantity|model)$/i.test(val)) continue;
         const next = allInputs[i + 1];
         const qtyRaw = next ? next.value : '';
-        pushLine(val, qtyRaw, null, null);
+        const row = allInputs[i].closest('tr, .el-table__row');
+        const outOfStock = /out\s*of\s*stock/i.test(String(row?.innerText || ''));
+        pushLine(val, qtyRaw, null, null, null, outOfStock);
       }
 
-      return out;
+      // Order-level totals Homelegance shows above the grid (exact labels — no calc)
+      const summaryEl =
+        document.querySelector('.db-table-total') ||
+        document.querySelector('.order-head .db-table-total') ||
+        document.querySelector('.surcharge-fee-span')?.parentElement;
+      const summaryText =
+        summaryEl?.innerText ||
+        document.querySelector('.order-head')?.innerText ||
+        document.body?.innerText ||
+        '';
+      const surchargeFee =
+        parseMoney(document.querySelector('.surcharge-fee-span')?.innerText || '') ??
+        moneyLabeled(summaryText, 'Surcharge Fee');
+      const summary = {
+        surchargeFee,
+        totalPrice: moneyLabeled(summaryText, 'Total Price'),
+        totalSavings: moneyLabeled(summaryText, 'Total Savings'),
+        totalCuFt: moneyLabeled(summaryText, 'Total CuFt'),
+        totalWeight: moneyLabeled(summaryText, 'Total Weight'),
+      };
+
+      return { lines: out, summary };
     })
-    .catch(() => []);
+    .catch(() => ({ lines: [], summary: null }));
 }
 
 /** Debug when Model/Qty grid stays empty after Batch OK. */
@@ -749,6 +910,161 @@ async function saveOrderDraft(page) {
   return saved;
 }
 
+/** Parse Homelegance stock label → qty (0 if Out of stock / Low stock / empty). */
+function parseWarehouseStockLabel(raw) {
+  const s = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return { raw: '', qty: 0, outOfStock: true };
+  const lower = s.toLowerCase();
+  if (/out\s*of\s*stock/.test(lower)) return { raw: s, qty: 0, outOfStock: true };
+  if (/low\s*stock/.test(lower)) return { raw: s, qty: 0, outOfStock: false, lowStock: true };
+  const m = s.replace(/,/g, '').match(/-?\d+/);
+  const qty = m ? parseInt(m[0], 10) : 0;
+  const n = Number.isFinite(qty) ? qty : 0;
+  return { raw: s, qty: n, outOfStock: !(n > 0) };
+}
+
+/** Scrape Santa Fe Springs + Remote Warehouse Stock from product / PDP page. */
+async function scrapeProductPageWarehouseStock(page) {
+  const scraped = await page
+    .evaluate(() => {
+      const text = String(document.body?.innerText || '');
+      const santa =
+        text.match(/Santa\s*Fe\s*Springs\s*Warehouse\s*Stock\s*:?\s*([^\n\r]+)/i) ||
+        text.match(/Warehouse\s*Stock\s*:?\s*([^\n\r]+)/i);
+      const remote = text.match(/Remote\s*Warehouse\s*Stock\s*:?\s*([^\n\r]+)/i);
+      return {
+        santaFeRaw: santa ? santa[1].trim() : null,
+        remoteRaw: remote ? remote[1].trim() : null,
+        hint: text.replace(/\s+/g, ' ').trim().slice(0, 240),
+      };
+    })
+    .catch(() => ({ santaFeRaw: null, remoteRaw: null, hint: '' }));
+
+  const santaFe = parseWarehouseStockLabel(scraped.santaFeRaw);
+  const remote = parseWarehouseStockLabel(scraped.remoteRaw);
+  const available = santaFe.qty > 0 || remote.qty > 0 || Boolean(remote.lowStock);
+  return {
+    santaFe: santaFe.raw || scraped.santaFeRaw || null,
+    remote: remote.raw || scraped.remoteRaw || null,
+    santaFeQty: santaFe.qty,
+    remoteQty: remote.qty,
+    available,
+    hint: scraped.hint || null,
+  };
+}
+
+/**
+ * Open product by MainSkuInventory subUrl, else site header search by model SKU.
+ * Returns { ok, method, url }.
+ */
+async function openProductBySku(page, { sku, subUrl }) {
+  const model = String(sku || '').trim();
+  const direct = absUrl(subUrl);
+  if (direct) {
+    console.log(`[Homelegance step3] OOS check → goto subUrl ${direct}`);
+    await page.goto(direct, { waitUntil: 'domcontentloaded', timeout: getPageLoadMs() });
+    await dismissOverlays(page);
+    await pause(page, 500);
+    return { ok: true, method: 'subUrl', url: direct };
+  }
+
+  if (!model) return { ok: false, method: 'none', url: null, error: 'No sku/subUrl' };
+
+  const origin = getSiteOrigin();
+  console.log(`[Homelegance step3] OOS check → site search for ${model}`);
+  await page.goto(origin, { waitUntil: 'domcontentloaded', timeout: getPageLoadMs() });
+  await dismissOverlays(page);
+  await pause(page, 400);
+
+  const searchSelectors = [
+    'input[name="keywords"]',
+    'input#keywords',
+    'input[name="keyword"]',
+    'input[placeholder*="Search" i]',
+    'input[type="search"]',
+    'header input[type="text"]',
+    '.search input[type="text"]',
+  ];
+
+  let filled = false;
+  for (const sel of searchSelectors) {
+    const loc = page.locator(sel).first();
+    if ((await loc.count()) === 0) continue;
+    if (!(await loc.isVisible().catch(() => false))) continue;
+    try {
+      await loc.click({ timeout: 3000 });
+      await loc.fill('');
+      await loc.fill(model);
+      filled = true;
+      break;
+    } catch {
+      /* next */
+    }
+  }
+  if (!filled) {
+    return { ok: false, method: 'search', url: null, error: 'Search input not found' };
+  }
+
+  await page.keyboard.press('Enter').catch(() => {});
+  await pause(page, 800);
+
+  // Prefer a result link that contains the model code
+  const clicked = await page.evaluate((skuNeedle) => {
+    const needle = String(skuNeedle || '').toLowerCase();
+    const links = [...document.querySelectorAll('a[href]')];
+    const hit =
+      links.find((a) => {
+        const href = (a.getAttribute('href') || '').toLowerCase();
+        const t = (a.innerText || a.textContent || '').toLowerCase();
+        return href.includes(needle) || t.includes(needle);
+      }) ||
+      links.find((a) => /model|product|dining|chair|table/i.test(a.getAttribute('href') || ''));
+    if (!hit) return null;
+    hit.click();
+    return hit.href || hit.getAttribute('href');
+  }, model);
+
+  await pause(page, 1000);
+  await dismissOverlays(page);
+  return {
+    ok: true,
+    method: 'search',
+    url: clicked || page.url(),
+  };
+}
+
+/**
+ * Create Orders row shows Out of stock → verify Santa Fe / Remote on product page.
+ * available=true → proceed (remote/back-order OK); else mark out_of_stock.
+ */
+async function verifyOutOfStockViaProductSearch(page, product) {
+  const sku = String(product?.subSku || product?.mainSku || '').trim();
+  const opened = await openProductBySku(page, { sku, subUrl: product?.subUrl });
+  if (!opened.ok) {
+    return {
+      available: false,
+      error: opened.error || 'Could not open product for stock check',
+      method: opened.method,
+      url: opened.url,
+    };
+  }
+  await pause(page, 400);
+  const stock = await scrapeProductPageWarehouseStock(page);
+  console.log(
+    `[Homelegance step3] OOS verify ${sku}: SantaFe=${stock.santaFe || '?'} Remote=${stock.remote || '?'} available=${stock.available}`
+  );
+  return {
+    ...stock,
+    method: opened.method,
+    url: opened.url || page.url(),
+    error: stock.available
+      ? null
+      : `Out of stock on all warehouses (Santa Fe: ${stock.santaFe || 'n/a'}, Remote: ${stock.remote || 'n/a'})`,
+  };
+}
+
 /**
  * @param {{ products: Array, dryRun?: boolean }} opts
  */
@@ -763,6 +1079,7 @@ export async function runStep3AddToCart(opts = {}) {
     dryRun: Boolean(dryRun),
     mode: 'batch',
     cartItems,
+    cartSummary: null,
     error: null,
   };
 
@@ -820,18 +1137,31 @@ export async function runStep3AddToCart(opts = {}) {
       await applyQtyOnGrid(page, toAdd);
     }
 
-    // Wait for grid Model + Qty to settle
+    // Wait for grid Model + Qty + Homelegance auto SubTotal/Surcharge to settle
     await pause(page, 600);
-    let grid = await scrapeGridLines(page);
-    for (let attempt = 0; attempt < 3 && grid.length === 0; attempt++) {
-      console.log(`[Homelegance step3] grid empty — wait again (${attempt + 1}/3)…`);
+    let scraped = await scrapeGridLines(page);
+    let grid = scraped.lines || [];
+    let cartSummary = scraped.summary || null;
+    for (
+      let attempt = 0;
+      attempt < 5 && (grid.length === 0 || grid.some((g) => g.totalPrice == null));
+      attempt++
+    ) {
+      console.log(
+        `[Homelegance step3] waiting for SubTotal/Surcharge (${attempt + 1}/5) lines=${grid.length}…`
+      );
       await pause(page, 800);
       await handleStockDialogs(page, { timeoutMs: 5000 });
-      if (batch.ok) await applyQtyOnGrid(page, toAdd);
-      grid = await scrapeGridLines(page);
+      if (batch.ok && grid.length === 0) await applyQtyOnGrid(page, toAdd);
+      scraped = await scrapeGridLines(page);
+      grid = scraped.lines || [];
+      cartSummary = scraped.summary || cartSummary;
     }
+    result.cartSummary = cartSummary;
     console.log(
-      `[Homelegance step3] grid lines=${grid.length} → ${grid.map((g) => `${g.subSku}@${g.qtyAdded}`).join(', ')}`
+      `[Homelegance step3] grid lines=${grid.length} → ${grid
+        .map((g) => `${g.subSku}@${g.qtyAdded}=$${g.totalPrice ?? '?'}`)
+        .join(', ')} surcharge=${cartSummary?.surchargeFee ?? '?'}`
     );
     if (grid.length === 0) {
       console.warn('[Homelegance step3] grid debug', JSON.stringify(await dumpGridDebug(page)));
@@ -849,7 +1179,12 @@ export async function runStep3AddToCart(opts = {}) {
           qtyRequested: p.qtyRequested,
           qtyAdded: hit.qtyAdded,
           unitPrice: hit.unitPrice,
+          promotionalPrice: hit.promotionalPrice ?? null,
+          originalPrice: hit.originalPrice ?? null,
           totalPrice: hit.totalPrice,
+          surchargeFee: cartSummary?.surchargeFee ?? null,
+          totalCuFt: cartSummary?.totalCuFt ?? null,
+          totalWeight: cartSummary?.totalWeight ?? null,
           currency: 'USD',
           status: hit.qtyAdded >= p.qtyRequested ? 'added' : 'partial',
           error:
@@ -857,6 +1192,7 @@ export async function runStep3AddToCart(opts = {}) {
               ? null
               : `grid qty ${hit.qtyAdded} < requested ${p.qtyRequested}`,
           method: batch.ok ? 'batch_input' : 'grid',
+          gridOutOfStock: Boolean(hit.outOfStock),
         });
       } else {
         cartItems.push({
@@ -867,14 +1203,50 @@ export async function runStep3AddToCart(opts = {}) {
           qtyAdded: 0,
           unitPrice: null,
           totalPrice: null,
+          surchargeFee: null,
+          totalCuFt: null,
+          totalWeight: null,
           currency: 'USD',
           status: 'failed',
           error: batch.ok
             ? 'Not found on Create Orders grid after Batch Input'
             : 'Not found on Create Orders grid after Model/Qty fill',
           method: batch.ok ? 'batch_input' : 'grid',
+          gridOutOfStock: false,
         });
       }
+    }
+
+    // Create Orders "Out of stock" under date → verify Santa Fe / Remote via product page
+    const oosRows = cartItems.filter((i) => i.gridOutOfStock && i.qtyAdded > 0);
+    if (oosRows.length) {
+      console.log(
+        `[Homelegance step3] grid Out of stock → verify warehouses for ${oosRows
+          .map((i) => i.subSku)
+          .join(', ')}`
+      );
+      for (const item of oosRows) {
+        const stock = await verifyOutOfStockViaProductSearch(page, item);
+        item.warehouseStock = {
+          santaFe: stock.santaFe,
+          remote: stock.remote,
+          santaFeQty: stock.santaFeQty,
+          remoteQty: stock.remoteQty,
+          available: stock.available,
+          method: stock.method,
+          url: stock.url,
+        };
+        if (stock.available) {
+          item.stockNote = `Create Orders showed Out of stock; verified available (Santa Fe: ${stock.santaFe || 'n/a'}, Remote: ${stock.remote || 'n/a'})`;
+          // proceed — keep added/partial
+        } else {
+          item.status = 'out_of_stock';
+          item.error = stock.error || 'Out of stock on Santa Fe and Remote warehouses';
+        }
+      }
+      // Return to Create Orders before Save
+      await openCreateOrders(page);
+      await pause(page, 500);
     }
 
     const saved = await saveOrderDraft(page);
@@ -895,7 +1267,7 @@ export async function runStep3AddToCart(opts = {}) {
   }
 
   const allOk = cartItems.length > 0 && cartItems.every((i) => i.status === 'added');
-  const anyOk = cartItems.some((i) => i.qtyAdded > 0);
+  const anyOk = cartItems.some((i) => i.status === 'added' || i.status === 'partial');
   result.success = allOk;
   if (!allOk) {
     result.error =

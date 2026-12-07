@@ -38,6 +38,7 @@ function resolveCartAction(actions) {
 }
 
 function actionBlobFromResult(result) {
+  const addToCart = result.orderJson?.addToCart || null;
   return {
     success: Boolean(result.success),
     action: result.action || null,
@@ -45,10 +46,17 @@ function actionBlobFromResult(result) {
     status: result.status || null,
     errorMessage: result.errorMessage || null,
     cartItems: result.cartItems || [],
+    // Homelegance Create Orders summary bar (UI auto-calc)
+    surchargeFee: addToCart?.surchargeFee ?? result.cartSummary?.surchargeFee ?? null,
+    totalPrice: addToCart?.totalPrice ?? result.cartSummary?.totalPrice ?? null,
+    totalSavings: addToCart?.totalSavings ?? result.cartSummary?.totalSavings ?? null,
+    totalCuFt: addToCart?.totalCuFt ?? result.cartSummary?.totalCuFt ?? null,
+    totalWeight: addToCart?.totalWeight ?? result.cartSummary?.totalWeight ?? null,
+    cartSummary: result.cartSummary || null,
     steps: result.steps || [],
     checkout: result.checkout || null,
     orderNo: result.orderJson?.orderNo || result.orderJson?.order_no || null,
-    addToCart: result.orderJson?.addToCart || null,
+    addToCart,
     homeleganceOrder: result.orderJson?.homeleganceOrder || null,
     updatedAt: new Date().toISOString(),
   };
@@ -62,6 +70,7 @@ function finalize(payload) {
     dryRun: payload.dryRun,
     action: payload.action,
     checkout: payload.checkout || null,
+    cartSummary: payload.cartSummary || null,
   });
 
   return {
@@ -74,6 +83,7 @@ function finalize(payload) {
     status: payload.status,
     errorMessage: payload.errorMessage || null,
     cartItems,
+    cartSummary: payload.cartSummary || null,
     orderJson,
     checkout: payload.checkout || null,
     dryRun: Boolean(payload.dryRun),
@@ -87,6 +97,8 @@ async function runCartOrPlace(opts = {}) {
   const dryRun = Boolean(opts.dryRun);
   const action = opts.action === ACTION_PLACE_ORDER ? ACTION_PLACE_ORDER : ACTION_ADD_TO_CART;
   const doCheckout = action === ACTION_PLACE_ORDER;
+  /** When place/cart is followed by fetch_pdf in the same job — keep browser logged in. */
+  const keepSessionOpen = Boolean(opts.keepSessionOpen);
   const steps = [];
   const originalOrderJson = opts.orderJson;
 
@@ -115,7 +127,7 @@ async function runCartOrPlace(opts = {}) {
 
   const foundProducts = (step2.products || []).filter((p) => p.status === 'found' && p.subSku);
   if (!step2.products?.length || !foundProducts.length) {
-    if (!dryRun) await closeBrowserSession();
+    if (!dryRun && !keepSessionOpen) await closeBrowserSession();
     return finalize({
       dryRun,
       action,
@@ -158,7 +170,10 @@ async function runCartOrPlace(opts = {}) {
     });
   }
 
-  if (!dryRun && !stopBeforeConfirm) {
+  if (!dryRun && keepSessionOpen) {
+    // Caller will fetch PDF on the same session — do not login again.
+    console.log('[Homelegance] keep browser session open for fetch_pdf');
+  } else if (!dryRun && !stopBeforeConfirm) {
     await closeBrowserSession();
   } else if (!dryRun && stopBeforeConfirm) {
     setTimeout(() => {
@@ -195,6 +210,7 @@ async function runCartOrPlace(opts = {}) {
     steps,
     orderJson: originalOrderJson,
     cartItems,
+    cartSummary: step3.cartSummary || null,
     addedToCart: allAdded,
     status,
     errorMessage:
@@ -283,6 +299,7 @@ async function runFetchPdfPart(opts) {
     orderJson,
     actor,
     purchaseOrderOverride,
+    reuseSession = false,
   } = opts;
 
   let row = await AddToCartOrderModel.findByOrderId(orderId);
@@ -315,6 +332,8 @@ async function runFetchPdfPart(opts) {
     orderJson: orderJsonForPo,
     marketplace: (row && row.marketplace) || marketplace,
     purchaseOrder,
+    // Same job as place/cart: reuse login. PDF-only jobs login fresh.
+    reuseSession: Boolean(reuseSession),
   });
 
   if (!fetchResult.success || !fetchResult.pdfDocs?.length) {
@@ -412,6 +431,8 @@ async function processJob(orderId) {
 
     const listingJson = opts.listingJson;
     const orderJson = opts.orderJson;
+    // Place/cart + PDF in one job → one login, then download docs (no re-login).
+    const keepSessionForPdf = Boolean(cartAction && wantPdf && !dryRun);
 
     if (cartAction) {
       if (!listingJson || !orderJson) {
@@ -432,6 +453,7 @@ async function processJob(orderId) {
         dryRun,
         action: cartAction,
         stopBeforeConfirm,
+        keepSessionOpen: keepSessionForPdf,
       });
 
       const ok = await persistCartOrPlaceResult(orderId, cartAction, result);
@@ -439,6 +461,7 @@ async function processJob(orderId) {
         console.warn(
           `[Homelegance] skip fetch_pdf — ${cartAction} did not succeed for ${orderId}`
         );
+        if (keepSessionForPdf) await closeBrowserSession();
         return;
       }
     }
@@ -451,6 +474,7 @@ async function processJob(orderId) {
         orderJson: opts.orderJson || { orderNo: orderId },
         actor: opts.actor || null,
         purchaseOrderOverride: opts.purchaseOrder || null,
+        reuseSession: keepSessionForPdf,
       });
     }
   } catch (error) {

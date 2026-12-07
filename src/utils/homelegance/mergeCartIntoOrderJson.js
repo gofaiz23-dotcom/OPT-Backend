@@ -9,6 +9,10 @@ export function mergeCartIntoOrderJson(orderJson, cartItems, meta = {}) {
 
   const items = Array.isArray(cartItems) ? cartItems : [];
 
+  const cartSummary =
+    meta.cartSummary && typeof meta.cartSummary === 'object' ? meta.cartSummary : null;
+  const surchargeFromItems = items.find((i) => i.surchargeFee != null)?.surchargeFee;
+
   base.addToCart = {
     items: items.map((i) => ({
       subSku: i.subSku ?? null,
@@ -17,12 +21,24 @@ export function mergeCartIntoOrderJson(orderJson, cartItems, meta = {}) {
       qtyRequested: i.qtyRequested ?? null,
       qtyAdded: i.qtyAdded ?? 0,
       unitPrice: i.unitPrice ?? null,
+      promotionalPrice: i.promotionalPrice ?? null,
+      originalPrice: i.originalPrice ?? null,
       totalPrice: i.totalPrice ?? null,
       surchargeFee: i.surchargeFee ?? null,
+      totalCuFt: i.totalCuFt ?? null,
+      totalWeight: i.totalWeight ?? null,
       currency: i.currency || 'USD',
       status: i.status ?? null,
       error: i.error ?? null,
     })),
+    // Homelegance Create Orders header (auto-calculated — do not recompute)
+    surchargeFee: cartSummary?.surchargeFee ?? surchargeFromItems ?? null,
+    totalPrice: cartSummary?.totalPrice ?? null,
+    totalSavings: cartSummary?.totalSavings ?? null,
+    totalCuFt:
+      cartSummary?.totalCuFt ?? items.find((i) => i.totalCuFt != null)?.totalCuFt ?? null,
+    totalWeight:
+      cartSummary?.totalWeight ?? items.find((i) => i.totalWeight != null)?.totalWeight ?? null,
     addedToCart: Boolean(meta.addedToCart),
     status: meta.status ?? null,
     dryRun: Boolean(meta.dryRun),

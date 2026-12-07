@@ -1,4 +1,5 @@
 import AddToCartOrderModel from '../../models/homelegance/addToCartOrder.model.js';
+import { resolveQueueJobPayload } from '../../models/homelegance/orderQueue.model.js';
 import { mergeCartIntoOrderJson } from '../../utils/homelegance/mergeCartIntoOrderJson.js';
 import { closeBrowserSession, runStep1Login } from '../../services/homelegance/step_1_login.service.js';
 import { runStep2SearchProduct } from '../../services/homelegance/step_2_search_product.service.js';
@@ -8,22 +9,25 @@ import {
   runFetchSalesOrderPdf,
   runStep4Checkout,
 } from '../../services/homelegance/step_4_checkout.service.js';
+import {
+  ACTION_ADD_TO_CART,
+  ACTION_FETCH_PDF,
+  ACTION_PLACE_ORDER,
+  isOrderJobLocked,
+  MAX_AUTOMATE_ORDERS,
+  normalizeActions,
+  queueAutomateJob,
+  tryLockOrderJob,
+  unlockOrderJob,
+} from '../../services/homelegance/automate/index.js';
 
-const runningJobs = new Set();
 /** orderId → { dryRun, action, stopBeforeConfirm, listingJson, orderJson, brand, marketplace } */
 const jobOptions = new Map();
 
+/** Minimal body: orderId required; brand/marketplace default; order/listing loaded from order_queue. */
 function validatePayload(body) {
   const errors = [];
   if (!body?.orderId || !String(body.orderId).trim()) errors.push('orderId is required');
-  if (!body?.brand || !String(body.brand).trim()) errors.push('brand is required');
-  if (!body?.marketplace || !String(body.marketplace).trim()) errors.push('marketplace is required');
-  if (body?.listingJson == null || typeof body.listingJson !== 'object') {
-    errors.push('listingJson is required (object)');
-  }
-  if (body?.orderJson == null || typeof body.orderJson !== 'object') {
-    errors.push('orderJson is required (object)');
-  }
   if (body?.action != null) {
     const a = String(body.action).trim();
     if (a !== 'add_to_cart' && a !== 'place_order') {
@@ -31,6 +35,29 @@ function validatePayload(body) {
     }
   }
   return errors;
+}
+
+function denormFromQueuePayload(payload) {
+  const d = payload?.denorm || {};
+  const fromOrder = AddToCartOrderModel.extractDenormFromOrderJson(payload?.orderJson);
+  return {
+    mpn: d.mpn ?? fromOrder.mpn ?? null,
+    sku: d.sku ?? fromOrder.sku ?? null,
+    accountId: d.accountId ?? fromOrder.accountId ?? payload?.accountId ?? null,
+    shipTypes: d.shipTypes ?? fromOrder.shipTypes ?? null,
+    packType: d.packType ?? fromOrder.packType ?? null,
+    isCombo: d.isCombo != null ? Boolean(d.isCombo) : Boolean(fromOrder.isCombo),
+    warehouses:
+      Array.isArray(d.warehouses) && d.warehouses.length
+        ? d.warehouses
+        : fromOrder.warehouses || [],
+    carriers:
+      Array.isArray(d.carriers) && d.carriers.length ? d.carriers : fromOrder.carriers || [],
+    trackingNumbers:
+      Array.isArray(d.trackingNumbers) && d.trackingNumbers.length
+        ? d.trackingNumbers
+        : fromOrder.trackingNumbers || [],
+  };
 }
 
 function resolveAction(raw) {
@@ -276,9 +303,7 @@ async function persistJobResult(orderId, action, result) {
 }
 
 async function processJob(orderId) {
-  if (runningJobs.has(orderId)) return;
-  runningJobs.add(orderId);
-
+  // Lock already held when job was queued
   const opts = jobOptions.has(orderId)
     ? jobOptions.get(orderId)
     : { dryRun: true, action: 'add_to_cart', stopBeforeConfirm: false };
@@ -304,7 +329,7 @@ async function processJob(orderId) {
       return;
     }
 
-    await AddToCartOrderModel.markActionRunning(orderId, action);
+    await AddToCartOrderModel.markActionRunning(orderId, action, opts.actor || null);
 
     const result = await runSteps({
       orderJson,
@@ -335,7 +360,7 @@ async function processJob(orderId) {
       console.error(`[Homelegance] failed to persist error for ${orderId}:`, e);
     }
   } finally {
-    runningJobs.delete(orderId);
+    unlockOrderJob(orderId);
   }
 }
 
@@ -365,6 +390,35 @@ function addToCartFromRow(row) {
   return null;
 }
 
+/** Minimal row for list table — no big TEXT JSON blobs. */
+function serializeCartRowMinimal(data) {
+  const legacyStatus = AddToCartOrderModel.deriveLegacyStatus(data);
+  return {
+    orderId: data.orderId,
+    brand: data.brand,
+    marketplace: data.marketplace,
+    mpn: data.mpn,
+    sku: data.sku,
+    isCombo: Boolean(data.isCombo),
+    warehouses: data.warehouses || [],
+    carriers: data.carriers || [],
+    trackingNumbers: data.trackingNumbers || [],
+    currentAction: data.currentAction,
+    addToCartStatus: data.addToCartStatus,
+    placeOrderStatus: data.placeOrderStatus,
+    fetchPdfStatus: data.fetchPdfStatus,
+    addedToCart: data.addToCartStatus === 'success',
+    status: legacyStatus,
+    errorMessage: data.errorMessage,
+    userId: data.userId ?? null,
+    userEmail: data.userEmail ?? null,
+    userName: data.userName ?? null,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
+/** Full row for GET by orderId / job responses. */
 function serializeCartRow(data) {
   const legacyStatus = AddToCartOrderModel.deriveLegacyStatus(data);
   const cartItems =
@@ -375,35 +429,18 @@ function serializeCartRow(data) {
   const addToCart = addToCartFromRow(data);
 
   return {
-    orderId: data.orderId,
-    brand: data.brand,
-    marketplace: data.marketplace,
-    mpn: data.mpn,
-    sku: data.sku,
-    isCombo: data.isCombo,
-    warehouses: data.warehouses || [],
-    carriers: data.carriers || [],
-    trackingNumbers: data.trackingNumbers || [],
-    currentAction: data.currentAction,
-    addToCartStatus: data.addToCartStatus,
-    placeOrderStatus: data.placeOrderStatus,
-    fetchPdfStatus: data.fetchPdfStatus,
+    ...serializeCartRowMinimal(data),
+    status: legacyStatus,
     addToCartJson: AddToCartOrderModel.parseJsonField(data.addToCartJson, null),
     placeOrderJson: AddToCartOrderModel.parseJsonField(data.placeOrderJson, null),
     fetchPdfJson: AddToCartOrderModel.parseJsonField(data.fetchPdfJson, null),
-    // Legacy fields for existing frontend
-    addedToCart: data.addToCartStatus === 'success',
-    status: legacyStatus,
     cartItems,
-    errorMessage: data.errorMessage,
     listingJson: null,
     orderJson: {
       orderNo: data.orderId,
       homeleganceOrder: hl,
       addToCart,
     },
-    createdAt: data.createdAt,
-    updatedAt: data.updatedAt,
   };
 }
 
@@ -446,13 +483,43 @@ export async function listCartOrders(req, res) {
       page,
       limit,
       totalPages,
-      data: rows.map((r) => serializeCartRow(r)),
+      data: rows.map((r) => serializeCartRowMinimal(r)),
     });
   } catch (error) {
     return res.status(error.status || 500).json({
       success: false,
       error: error.message || 'Failed to list cart orders',
       code: error.code || 'LIST_CART_ERROR',
+    });
+  }
+}
+
+/** DELETE /api/homelegance/add-to-cart?startDate=&endDate= — SUPER_ADMIN only */
+export async function deleteCartOrdersByDateRange(req, res) {
+  try {
+    const startDate = String(req.query.startDate || req.query.start_date || '').trim();
+    const endDate = String(req.query.endDate || req.query.end_date || '').trim();
+    if (!startDate || !endDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'startDate and endDate are required (YYYY-MM-DD)',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const result = await AddToCartOrderModel.deleteByCreatedAtRange(startDate, endDate);
+    return res.json({
+      success: true,
+      deleted: result.count,
+      startDate: result.startDate,
+      endDate: result.endDate,
+      message: `Deleted ${result.count} AddToCartOrder row(s)`,
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to delete by date range',
+      code: error.code || 'DELETE_BY_DATE_ERROR',
     });
   }
 }
@@ -499,10 +566,19 @@ export async function addToCart(req, res) {
 
     const actionPeek = resolveAction(body.action);
     const isRunning =
-      runningJobs.has(orderId) ||
+      isOrderJobLocked(orderId) ||
       existing?.addToCartStatus === 'running' ||
       existing?.placeOrderStatus === 'running' ||
       existing?.fetchPdfStatus === 'running';
+
+    if (isRunning) {
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'This order is already running for another user/request. Wait until it finishes.',
+        data: existing ? serializeCartRow(existing) : existing,
+      });
+    }
 
     if (existing?.placeOrderStatus === 'success' && !body.force) {
       return res.status(200).json({
@@ -526,15 +602,6 @@ export async function addToCart(req, res) {
       });
     }
 
-    if (isRunning) {
-      return res.status(200).json({
-        success: true,
-        queued: false,
-        message: 'Add-to-cart already in progress',
-        data: existing ? serializeCartRow(existing) : existing,
-      });
-    }
-
     const stopBeforeConfirm =
       body.stopBeforeConfirm === true ||
       body.stopBeforeConfirm === 'true' ||
@@ -544,30 +611,75 @@ export async function addToCart(req, res) {
     if (stopBeforeConfirm) dryRun = false;
     const action = stopBeforeConfirm ? 'place_order' : actionPeek;
 
-    const denorm = AddToCartOrderModel.extractDenormFromOrderJson(body.orderJson);
+    const actor = AddToCartOrderModel.actorFromReqUser(req.user);
+    const brand = String(body.brand || 'Homelegance').trim() || 'Homelegance';
+    const marketplace = String(body.marketplace || 'Giga').trim() || 'Giga';
+
+    // Load orderJson + listingJson from order_queue (body overrides optional)
+    const queuePayload = await resolveQueueJobPayload({
+      orderId,
+      brand,
+      marketplace,
+      orderJsonOverride:
+        body.orderJson && typeof body.orderJson === 'object' ? body.orderJson : null,
+      listingJsonOverride:
+        body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : null,
+    });
+    const denorm = denormFromQueuePayload(queuePayload);
+
+    const previousActionStatus =
+      action === 'place_order'
+        ? existing?.placeOrderStatus || null
+        : existing?.addToCartStatus || null;
+    const retriedAfterFail = String(previousActionStatus || '').toLowerCase() === 'failed';
+
     const row = await AddToCartOrderModel.upsertPending({
       orderId,
-      brand: String(body.brand).trim(),
-      marketplace: String(body.marketplace).trim(),
-      orderJson: body.orderJson,
+      brand: queuePayload.brand,
+      marketplace: queuePayload.marketplace,
+      orderJson: queuePayload.orderJson,
       denorm,
       resetActionStatuses: false,
+      actor,
     });
+
+    // Same orderId — block multi-user / double start (memory + DB)
+    if (!tryLockOrderJob(orderId)) {
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'This order is already running for another user/request. Wait until it finishes.',
+        data: serializeCartRow(row),
+      });
+    }
+
+    const claim = await AddToCartOrderModel.tryClaimOrderJob(orderId, action, actor);
+    if (!claim.claimed) {
+      unlockOrderJob(orderId);
+      return res.status(200).json({
+        success: true,
+        queued: false,
+        message: 'This order is already running for another user/request. Wait until it finishes.',
+        data: claim.row ? serializeCartRow(claim.row) : serializeCartRow(row),
+      });
+    }
 
     jobOptions.set(orderId, {
       dryRun,
       action,
       stopBeforeConfirm,
-      listingJson: body.listingJson,
-      orderJson: body.orderJson,
-      brand: String(body.brand).trim(),
-      marketplace: String(body.marketplace).trim(),
+      listingJson: queuePayload.listingJson,
+      orderJson: queuePayload.orderJson,
+      brand: queuePayload.brand,
+      marketplace: queuePayload.marketplace,
+      actor,
     });
 
     setImmediate(() => {
-      processJob(orderId).catch((e) =>
-        console.error(`[Homelegance] unhandled job error ${orderId}:`, e)
-      );
+      processJob(orderId).catch((e) => {
+        console.error(`[Homelegance] unhandled job error ${orderId}:`, e);
+        unlockOrderJob(orderId);
+      });
     });
 
     const actionLabel = stopBeforeConfirm
@@ -576,15 +688,24 @@ export async function addToCart(req, res) {
         ? 'Place order'
         : 'Add to cart only';
 
+    const baseMsg = dryRun
+      ? `Dry-run queued — ${actionLabel}`
+      : `Live job started — ${actionLabel}`;
+    const message = retriedAfterFail
+      ? `Re-run after previous failure — ${baseMsg}. Final success/fail will update this order.`
+      : `${baseMsg}. Final success/fail will update this order.`;
+
+    const fresh = await AddToCartOrderModel.findByOrderId(orderId).catch(() => row);
+
     return res.status(202).json({
       success: true,
       queued: true,
       dryRun,
       action,
-      message: dryRun
-        ? `Dry-run queued — ${actionLabel}`
-        : `Live job started — ${actionLabel}`,
-      data: serializeCartRow(row),
+      retriedAfterFail,
+      previousActionStatus: previousActionStatus || null,
+      message,
+      data: serializeCartRow(fresh || row),
     });
   } catch (error) {
     console.error('[Homelegance] addToCart error:', error);
@@ -608,29 +729,59 @@ export async function fetchOrderPdf(req, res) {
     }
 
     const body = req.body || {};
-    const marketplace = String(body.marketplace || 'Giga').trim();
-    const brand = String(body.brand || 'Homelegance').trim();
-    const orderJson =
-      body.orderJson && typeof body.orderJson === 'object'
-        ? body.orderJson
-        : { orderNo: orderId };
-    if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
+    const marketplace = String(body.marketplace || 'Giga').trim() || 'Giga';
+    const brand = String(body.brand || 'Homelegance').trim() || 'Homelegance';
 
-    let row = null;
+    const actor = AddToCartOrderModel.actorFromReqUser(req.user);
+    let queuePayload = null;
     try {
-      row = await AddToCartOrderModel.findByOrderId(orderId);
-      if (!row) {
-        row = await AddToCartOrderModel.upsertPending({
+      queuePayload = await resolveQueueJobPayload({
+        orderId,
+        brand,
+        marketplace,
+        orderJsonOverride:
+          body.orderJson && typeof body.orderJson === 'object' ? body.orderJson : null,
+        listingJsonOverride:
+          body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : null,
+      });
+    } catch (queueErr) {
+      if (queueErr?.status === 404 && body.orderJson && typeof body.orderJson === 'object') {
+        queuePayload = {
           orderId,
           brand,
           marketplace,
+          orderJson: body.orderJson,
+          listingJson: body.listingJson || { brand },
+          denorm: AddToCartOrderModel.extractDenormFromOrderJson(body.orderJson),
+        };
+      } else {
+        throw queueErr;
+      }
+    }
+
+    const orderJson = queuePayload.orderJson || { orderNo: orderId };
+    if (!orderJson.orderNo && !orderJson.order_no) orderJson.orderNo = orderId;
+
+    let row = null;
+    let previousPdfStatus = null;
+    let retriedAfterFail = false;
+    try {
+      row = await AddToCartOrderModel.findByOrderId(orderId);
+      previousPdfStatus = row?.fetchPdfStatus || null;
+      retriedAfterFail = String(previousPdfStatus || '').toLowerCase() === 'failed';
+      if (!row) {
+        row = await AddToCartOrderModel.upsertPending({
+          orderId,
+          brand: queuePayload.brand,
+          marketplace: queuePayload.marketplace,
           orderJson,
-          denorm: AddToCartOrderModel.extractDenormFromOrderJson(orderJson),
+          denorm: denormFromQueuePayload(queuePayload),
+          actor,
         });
       }
     } catch (dbErr) {
       console.warn(
-        '[Homelegance] DB unavailable for fetch-pdf — continuing with body orderJson:',
+        '[Homelegance] DB unavailable for fetch-pdf — continuing with queue/body orderJson:',
         dbErr?.message || dbErr
       );
     }
@@ -653,21 +804,32 @@ export async function fetchOrderPdf(req, res) {
       body.purchaseOrder || body.po
     );
 
-    if (runningJobs.has(orderId)) {
+    if (isOrderJobLocked(orderId)) {
       return res.status(409).json({
         success: false,
-        error: 'Another Homelegance job is already running for this order',
+        error: 'This order is already running for another user/request. Wait until it finishes.',
         code: 'JOB_IN_PROGRESS',
       });
     }
 
-    runningJobs.add(orderId);
-    try {
-      if (row) {
-        await AddToCartOrderModel.markActionRunning(orderId, 'fetch_pdf');
+    if (!tryLockOrderJob(orderId)) {
+      return res.status(409).json({
+        success: false,
+        error: 'This order is already running for another user/request. Wait until it finishes.',
+        code: 'JOB_IN_PROGRESS',
+      });
+    }
+
+    if (row) {
+      const claim = await AddToCartOrderModel.tryClaimOrderJob(orderId, 'fetch_pdf', actor);
+      if (!claim.claimed) {
+        unlockOrderJob(orderId);
+        return res.status(409).json({
+          success: false,
+          error: 'This order is already running for another user/request. Wait until it finishes.',
+          code: 'JOB_IN_PROGRESS',
+        });
       }
-    } catch (_) {
-      /* ignore */
     }
 
     let fetchResult;
@@ -680,7 +842,7 @@ export async function fetchOrderPdf(req, res) {
         purchaseOrder,
       });
     } finally {
-      runningJobs.delete(orderId);
+      unlockOrderJob(orderId);
     }
 
     if (!fetchResult.success || !fetchResult.pdfDocs?.length) {
@@ -709,6 +871,11 @@ export async function fetchOrderPdf(req, res) {
         code: 'PDF_FETCH_FAILED',
         purchaseOrder: failPayload.purchaseOrder,
         salesOrder: failPayload.salesOrder,
+        retriedAfterFail,
+        previousActionStatus: previousPdfStatus,
+        message: retriedAfterFail
+          ? `Re-run after previous PDF failure — still failed: ${failPayload.error}`
+          : failPayload.error,
       });
     }
 
@@ -765,6 +932,11 @@ export async function fetchOrderPdf(req, res) {
       purchaseOrder: fetchResult.purchaseOrder || purchaseOrder,
       salesOrder: fetchResult.salesOrder || null,
       bytes: responseBuffer?.length || null,
+      retriedAfterFail,
+      previousActionStatus: previousPdfStatus,
+      message: retriedAfterFail
+        ? 'Re-run after previous PDF failure — now success (stored in S3)'
+        : 'Sales order PDF stored in S3',
     });
   } catch (error) {
     console.error('[Homelegance] fetchOrderPdf error:', error);
@@ -789,6 +961,295 @@ export async function fetchOrderPdf(req, res) {
       success: false,
       error: error.message || 'Failed to fetch PDF',
       code: error.code || 'PDF_FETCH_ERROR',
+      message: error.message || 'Failed to fetch PDF',
+    });
+  }
+}
+
+/**
+ * Enqueue one order for automate (bg). Returns per-order result.
+ */
+async function enqueueOneAutomateOrder({
+  orderId,
+  actions,
+  force,
+  dryRun,
+  stopBeforeConfirm,
+  actor,
+  brand,
+  marketplace,
+  purchaseOrder,
+  orderJsonOverride,
+  listingJsonOverride,
+}) {
+  const existing = await AddToCartOrderModel.findByOrderId(orderId);
+
+  const isRunning =
+    isOrderJobLocked(orderId) ||
+    existing?.addToCartStatus === 'running' ||
+    existing?.placeOrderStatus === 'running' ||
+    existing?.fetchPdfStatus === 'running';
+
+  if (isRunning) {
+    return {
+      orderId,
+      queued: false,
+      reason: 'already_running',
+      message: 'Already running — skipped',
+      data: existing ? serializeCartRow(existing) : null,
+    };
+  }
+
+  let runActions = [...actions];
+  if (!force && existing) {
+    if (runActions.includes(ACTION_PLACE_ORDER) && existing.placeOrderStatus === 'success') {
+      runActions = runActions.filter((a) => a !== ACTION_PLACE_ORDER);
+    }
+    if (runActions.includes(ACTION_ADD_TO_CART) && existing.addToCartStatus === 'success') {
+      runActions = runActions.filter((a) => a !== ACTION_ADD_TO_CART);
+    }
+    if (runActions.includes(ACTION_FETCH_PDF) && existing.fetchPdfStatus === 'success') {
+      runActions = runActions.filter((a) => a !== ACTION_FETCH_PDF);
+    }
+  }
+
+  if (!runActions.length) {
+    return {
+      orderId,
+      queued: false,
+      reason: 'already_done',
+      message: 'Selected actions already succeeded',
+      data: existing ? serializeCartRow(existing) : null,
+    };
+  }
+
+  let orderDryRun = dryRun;
+  if (runActions.length === 1 && runActions[0] === ACTION_FETCH_PDF) orderDryRun = false;
+
+  let queuePayload;
+  try {
+    queuePayload = await resolveQueueJobPayload({
+      orderId,
+      brand,
+      marketplace,
+      orderJsonOverride,
+      listingJsonOverride,
+    });
+  } catch (queueErr) {
+    if (
+      runActions.length === 1 &&
+      runActions[0] === ACTION_FETCH_PDF &&
+      orderJsonOverride
+    ) {
+      queuePayload = {
+        orderId,
+        brand,
+        marketplace,
+        orderJson: orderJsonOverride,
+        listingJson: listingJsonOverride || { brand },
+        denorm: AddToCartOrderModel.extractDenormFromOrderJson(orderJsonOverride),
+      };
+    } else {
+      return {
+        orderId,
+        queued: false,
+        reason: 'queue_load_failed',
+        message: queueErr.message || 'Failed to load order_queue',
+        data: null,
+      };
+    }
+  }
+
+  const denorm = denormFromQueuePayload(queuePayload);
+  const row = await AddToCartOrderModel.upsertPending({
+    orderId,
+    brand: queuePayload.brand,
+    marketplace: queuePayload.marketplace,
+    orderJson: queuePayload.orderJson || { orderNo: orderId },
+    denorm,
+    resetActionStatuses: false,
+    actor,
+  });
+
+  // Memory lock = reserved for serial browser queue (same orderId can't double-queue).
+  // DB "running" is set later when this order's turn starts (browser one-at-a-time).
+  if (!tryLockOrderJob(orderId)) {
+    return {
+      orderId,
+      queued: false,
+      reason: 'already_running',
+      message: 'Already queued/running — skipped',
+      data: serializeCartRow(row),
+    };
+  }
+
+  const queued = queueAutomateJob({
+    orderId,
+    actions: runActions,
+    dryRun: orderDryRun,
+    stopBeforeConfirm,
+    listingJson: queuePayload.listingJson,
+    orderJson: queuePayload.orderJson || { orderNo: orderId },
+    brand: queuePayload.brand,
+    marketplace: queuePayload.marketplace,
+    actor,
+    purchaseOrder: purchaseOrder || null,
+    lockAlreadyHeld: true,
+  });
+
+  if (!queued.queued) {
+    unlockOrderJob(orderId);
+    return {
+      orderId,
+      queued: false,
+      reason: 'already_running',
+      message: 'Already queued/running — skipped',
+      data: serializeCartRow(row),
+    };
+  }
+
+  const fresh = await AddToCartOrderModel.findByOrderId(orderId).catch(() => row);
+  return {
+    orderId,
+    queued: true,
+    actions: runActions,
+    reason: null,
+    message: 'Queued in background (browser runs one order at a time)',
+    data: serializeCartRow(fresh || row),
+  };
+}
+
+/**
+ * POST /api/homelegance/add-to-cart/automate
+ * Single or batch (max 100), all bg:
+ *   { orderId } OR { orderIds: string[] }
+ *   { actions: ['add_to_cart'|'place_order'|'fetch_pdf'], force?, dryRun? }
+ */
+export async function runAutomate(req, res) {
+  try {
+    const body = req.body || {};
+    const actions = normalizeActions(body);
+
+    if (!actions.length) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'actions required — e.g. actions: ["add_to_cart","place_order","fetch_pdf"]',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const rawIds = [];
+    if (Array.isArray(body.orderIds)) {
+      for (const v of body.orderIds) {
+        const id = String(v || '').trim();
+        if (id) rawIds.push(id);
+      }
+    }
+    const single = String(body.orderId || '').trim();
+    if (single) rawIds.push(single);
+
+    // unique, preserve order
+    const seen = new Set();
+    const orderIds = [];
+    for (const id of rawIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      orderIds.push(id);
+    }
+
+    if (!orderIds.length) {
+      return res.status(400).json({
+        success: false,
+        error: 'orderId or orderIds required',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    if (orderIds.length > MAX_AUTOMATE_ORDERS) {
+      return res.status(400).json({
+        success: false,
+        error: `Max ${MAX_AUTOMATE_ORDERS} orders per request (got ${orderIds.length})`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const force = body.force === true || body.force === 'true';
+    const stopBeforeConfirm =
+      body.stopBeforeConfirm === true ||
+      body.stopBeforeConfirm === 'true' ||
+      body.rehearsal === true ||
+      body.rehearsal === 'true';
+    let dryRun = body.dryRun === false || body.dryRun === 'false' ? false : true;
+    if (stopBeforeConfirm) dryRun = false;
+
+    const actor = AddToCartOrderModel.actorFromReqUser(req.user);
+    const brand = String(body.brand || 'Homelegance').trim() || 'Homelegance';
+    const marketplace = String(body.marketplace || 'Giga').trim() || 'Giga';
+    const purchaseOrder = body.purchaseOrder || body.po || null;
+    const orderJsonOverride =
+      body.orderJson && typeof body.orderJson === 'object' ? body.orderJson : null;
+    const listingJsonOverride =
+      body.listingJson && typeof body.listingJson === 'object' ? body.listingJson : null;
+
+    const results = [];
+    for (const orderId of orderIds) {
+      // Single-order body overrides only apply when one id
+      const oj = orderIds.length === 1 ? orderJsonOverride : null;
+      const lj = orderIds.length === 1 ? listingJsonOverride : null;
+      // eslint-disable-next-line no-await-in-loop
+      const one = await enqueueOneAutomateOrder({
+        orderId,
+        actions,
+        force,
+        dryRun,
+        stopBeforeConfirm,
+        actor,
+        brand,
+        marketplace,
+        purchaseOrder,
+        orderJsonOverride: oj,
+        listingJsonOverride: lj,
+      });
+      results.push(one);
+    }
+
+    const queuedList = results.filter((r) => r.queued);
+    const skipped = results.filter((r) => !r.queued);
+    const labels = actions.map((a) =>
+      a === ACTION_PLACE_ORDER
+        ? 'Place order'
+        : a === ACTION_FETCH_PDF
+          ? 'Fetch PDF'
+          : 'Add to cart'
+    );
+
+    const message =
+      orderIds.length === 1
+        ? queuedList.length
+          ? `Live job queued — ${labels.join(' → ')}. Runs in background.`
+          : skipped[0]?.message || 'Not queued'
+        : `Queued ${queuedList.length}/${orderIds.length} orders in background (max ${MAX_AUTOMATE_ORDERS}; serial browser). Skipped ${skipped.length}.`;
+
+    return res.status(202).json({
+      success: true,
+      queued: queuedList.length > 0,
+      dryRun,
+      actions,
+      total: orderIds.length,
+      queuedCount: queuedList.length,
+      skippedCount: skipped.length,
+      results,
+      message,
+      /** single-order compat */
+      data: orderIds.length === 1 ? results[0]?.data : undefined,
+    });
+  } catch (error) {
+    console.error('[Homelegance] runAutomate error:', error);
+    return res.status(error.status || 500).json({
+      success: false,
+      error: error.message || 'Failed to start automate job',
+      code: error.code || 'AUTOMATE_ERROR',
     });
   }
 }

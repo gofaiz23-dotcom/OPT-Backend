@@ -20,6 +20,68 @@ export function stringifyJsonField(value) {
   }
 }
 
+const DROPPED_JSON_KEYS = new Set([
+  '_buffer',
+  'subUrl',
+  'loginUrl',
+  'finalUrl',
+  'salesOrder2Url',
+  'selectable',
+]);
+
+function isVendorPageUrl(value) {
+  if (typeof value !== 'string') return false;
+  if (/\.pdf(\?|$)/i.test(value)) return false;
+  if (/contabostorage|amazonaws\.com|s3[.-]/i.test(value)) return false;
+  return /tablepageinit|shopla|\/login/i.test(value);
+}
+
+/**
+ * Stored action JSON: no PDF bytes, no vendor page URLs, no calendar day list,
+ * and no second copy of checkout inside a step.
+ */
+export function compactStoredJson(value, seen = new WeakSet()) {
+  if (value == null || typeof value !== 'object') return value;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) return undefined;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => compactStoredJson(item, seen))
+      .filter((item) => item !== undefined);
+  }
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (DROPPED_JSON_KEYS.has(key)) continue;
+    if (child && child.type === 'Buffer' && Array.isArray(child.data)) continue;
+    if (key === 'url' && isVendorPageUrl(child)) continue;
+    out[key] = compactStoredJson(child, seen);
+  }
+  if (out.checkout && Array.isArray(out.steps)) {
+    out.steps = out.steps.map((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return step;
+      const next = { ...step };
+      delete next.checkout;
+      delete next.products;
+      delete next.cartItems;
+      return next;
+    });
+  }
+  if (out.checkout && Array.isArray(out.checkout.steps)) {
+    out.checkout.steps = out.checkout.steps.filter((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
+      const keys = Object.keys(step);
+      return !(keys.length === 1 && keys[0] === 'shipping');
+    });
+  }
+  return out;
+}
+
+/** Drop PDF file bytes before a JSON column is written. The file stays on S3. */
+export function omitStoredFileBytes(value, seen = new WeakSet()) {
+  return compactStoredJson(value, seen);
+}
+
 function uniqueStrings(values = []) {
   const out = [];
   const seen = new Set();
@@ -90,9 +152,16 @@ export function extractDenormFromOrderJson(orderJson) {
     for (const t of oj.trackingNumbers) if (t) trackingNumbers.push(String(t));
   }
 
+  const accountId = oj.accountId ?? oj.account_id ?? null;
+  const shipTypes = oj.shipTypes ?? oj.ship_types ?? null;
+  const packType = oj.packType ?? oj.pack_type ?? null;
+
   return {
     mpn: uniqueStrings(mpns).join(', ') || null,
     sku: uniqueStrings(skus).join(', ') || null,
+    accountId: accountId != null && String(accountId).trim() !== '' ? String(accountId).trim() : null,
+    shipTypes: shipTypes != null && String(shipTypes).trim() !== '' ? String(shipTypes).trim() : null,
+    packType: packType != null && String(packType).trim() !== '' ? String(packType).trim() : null,
     isCombo: Boolean(isCombo || oj.isCombo),
     warehouses: uniqueStrings(warehouses),
     carriers: uniqueStrings(carriers),
@@ -239,6 +308,32 @@ export async function list({
       orderBy: { createdAt: 'desc' },
       take: pageSize,
       skip: offset,
+      // Skip heavy TEXT JSON columns for fast list
+      select: {
+        id: true,
+        orderId: true,
+        brand: true,
+        marketplace: true,
+        accountId: true,
+        mpn: true,
+        sku: true,
+        shipTypes: true,
+        packType: true,
+        isCombo: true,
+        warehouses: true,
+        carriers: true,
+        trackingNumbers: true,
+        currentAction: true,
+        errorMessage: true,
+        userId: true,
+        userEmail: true,
+        userName: true,
+        addToCartStatus: true,
+        placeOrderStatus: true,
+        fetchPdfStatus: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     }),
     prisma.addToCartOrder.count({ where }),
   ]);
@@ -253,6 +348,27 @@ export async function list({
   };
 }
 
+/** Normalize JWT / req.user into persisted actor columns. */
+export function actorFromReqUser(user) {
+  if (!user || typeof user !== 'object') {
+    return { userId: null, userEmail: null, userName: null };
+  }
+  const userId =
+    user.userId != null && String(user.userId).trim() !== ''
+      ? String(user.userId).trim()
+      : null;
+  const userEmail =
+    user.email != null && String(user.email).trim() !== ''
+      ? String(user.email).trim()
+      : null;
+  const userNameRaw = user.name || user.fullName || user.username || null;
+  const userName =
+    userNameRaw != null && String(userNameRaw).trim() !== ''
+      ? String(userNameRaw).trim()
+      : null;
+  return { userId, userEmail, userName };
+}
+
 export async function upsertPending({
   orderId,
   brand,
@@ -260,6 +376,7 @@ export async function upsertPending({
   orderJson = null,
   denorm = null,
   resetActionStatuses = true,
+  actor = null,
 }) {
   const cols = denorm || extractDenormFromOrderJson(orderJson);
   const base = {
@@ -267,6 +384,9 @@ export async function upsertPending({
     marketplace: String(marketplace),
     mpn: cols.mpn ?? null,
     sku: cols.sku ?? null,
+    accountId: cols.accountId != null && String(cols.accountId).trim() !== '' ? String(cols.accountId).trim() : null,
+    shipTypes: cols.shipTypes != null && String(cols.shipTypes).trim() !== '' ? String(cols.shipTypes).trim() : null,
+    packType: cols.packType != null && String(cols.packType).trim() !== '' ? String(cols.packType).trim() : null,
     isCombo: Boolean(cols.isCombo),
     warehouses: Array.isArray(cols.warehouses) ? cols.warehouses : [],
     carriers: Array.isArray(cols.carriers) ? cols.carriers : [],
@@ -274,6 +394,12 @@ export async function upsertPending({
     errorMessage: null,
     currentAction: null,
   };
+
+  if (actor && typeof actor === 'object') {
+    if (actor.userId != null) base.userId = String(actor.userId);
+    if (actor.userEmail != null) base.userEmail = String(actor.userEmail);
+    if (actor.userName != null) base.userName = String(actor.userName);
+  }
 
   const create = {
     orderId: String(orderId),
@@ -296,7 +422,7 @@ export async function upsertPending({
   });
 }
 
-export async function markActionRunning(orderId, action) {
+export async function markActionRunning(orderId, action, actor = null) {
   const data = {
     currentAction: String(action),
     errorMessage: null,
@@ -305,10 +431,59 @@ export async function markActionRunning(orderId, action) {
   else if (action === 'fetch_pdf') data.fetchPdfStatus = 'running';
   else data.addToCartStatus = 'running';
 
+  if (actor && typeof actor === 'object') {
+    if (actor.userId != null) data.userId = String(actor.userId);
+    if (actor.userEmail != null) data.userEmail = String(actor.userEmail);
+    if (actor.userName != null) data.userName = String(actor.userName);
+  }
+
   return prisma.addToCartOrder.update({
     where: { orderId: String(orderId) },
     data,
   });
+}
+
+/**
+ * Atomic claim: set action to running only if no action is already running.
+ * Blocks multi-user / double-click for the same orderId.
+ * @returns {Promise<{ claimed: boolean, row: object|null }>}
+ */
+export async function tryClaimOrderJob(orderId, action, actor = null) {
+  const id = String(orderId || '').trim();
+  if (!id) return { claimed: false, row: null };
+
+  const data = {
+    currentAction: String(action || 'add_to_cart'),
+    errorMessage: null,
+  };
+  if (action === 'place_order') data.placeOrderStatus = 'running';
+  else if (action === 'fetch_pdf') data.fetchPdfStatus = 'running';
+  else data.addToCartStatus = 'running';
+
+  if (actor && typeof actor === 'object') {
+    if (actor.userId != null) data.userId = String(actor.userId);
+    if (actor.userEmail != null) data.userEmail = String(actor.userEmail);
+    if (actor.userName != null) data.userName = String(actor.userName);
+  }
+
+  const result = await prisma.addToCartOrder.updateMany({
+    where: {
+      orderId: id,
+      AND: [
+        { addToCartStatus: { not: 'running' } },
+        { placeOrderStatus: { not: 'running' } },
+        { fetchPdfStatus: { not: 'running' } },
+      ],
+    },
+    data,
+  });
+
+  if (result.count !== 1) {
+    const row = await findByOrderId(id);
+    return { claimed: false, row };
+  }
+  const row = await findByOrderId(id);
+  return { claimed: true, row };
 }
 
 /**
@@ -331,7 +506,7 @@ export async function markActionResult(
     errorMessage: errorMessage || null,
   };
 
-  const payload = stringifyJsonField(json);
+  const payload = stringifyJsonField(compactStoredJson(json));
 
   if (action === 'place_order') {
     data.placeOrderStatus = String(status);
@@ -367,6 +542,37 @@ export async function markActionResult(
   });
 }
 
+/**
+ * Delete rows whose createdAt is within [startDate, endDate] (inclusive calendar days, UTC day bounds).
+ * @returns {{ count: number }}
+ */
+export async function deleteByCreatedAtRange(startDate, endDate) {
+  const start = String(startDate || '').trim();
+  const end = String(endDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    const err = new Error('startDate and endDate must be YYYY-MM-DD');
+    err.status = 400;
+    err.code = 'VALIDATION_ERROR';
+    throw err;
+  }
+  if (start > end) {
+    const err = new Error('startDate must be on or before endDate');
+    err.status = 400;
+    err.code = 'VALIDATION_ERROR';
+    throw err;
+  }
+
+  const gte = new Date(`${start}T00:00:00.000Z`);
+  const lte = new Date(`${end}T23:59:59.999Z`);
+
+  const result = await prisma.addToCartOrder.deleteMany({
+    where: {
+      createdAt: { gte, lte },
+    },
+  });
+  return { count: result.count || 0, startDate: start, endDate: end };
+}
+
 /** @deprecated use markActionRunning / markActionResult */
 export async function markAdding(orderId) {
   return markActionRunning(orderId, 'add_to_cart');
@@ -395,12 +601,15 @@ export default {
   stringifyJsonField,
   extractDenormFromOrderJson,
   deriveLegacyStatus,
+  actorFromReqUser,
   findByOrderId,
   findByOrderIds,
+  deleteByCreatedAtRange,
   findById,
   list,
   upsertPending,
   markActionRunning,
+  tryClaimOrderJob,
   markActionResult,
   markAdding,
   markResult,

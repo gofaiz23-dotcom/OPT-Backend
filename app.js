@@ -4,6 +4,10 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import apiRoutes from './src/routes/index.js';
+import {
+  RATE_LIMIT_WINDOW_MS,
+  RATE_LIMIT_MAX_REQUESTS,
+} from './src/config/homelegance/settings.js';
 
 const app = express();
 
@@ -34,12 +38,10 @@ app.use(
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-const windowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10);
-const max = parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '500', 10);
 app.use(
   rateLimit({
-    windowMs: Number.isFinite(windowMs) ? windowMs : 900000,
-    max: Number.isFinite(max) ? max : 500,
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    max: RATE_LIMIT_MAX_REQUESTS,
     standardHeaders: true,
     legacyHeaders: false,
   })

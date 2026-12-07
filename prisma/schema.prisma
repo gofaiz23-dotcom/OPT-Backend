@@ -15,6 +15,9 @@ model AddToCartOrder {
 
   mpn              String?  @map("mpn")
   sku              String?  @map("sku")
+  accountId        String?  @map("account_id")
+  shipTypes        String?  @map("ship_types")
+  packType         String?  @map("pack_type")
   isCombo          Boolean  @default(false) @map("is_combo")
   warehouses       String[] @default([]) @map("warehouses")
   carriers         String[] @default([]) @map("carriers")
@@ -22,6 +25,11 @@ model AddToCartOrder {
 
   currentAction    String?  @map("current_action")
   errorMessage     String?  @map("error_message")
+
+  /** Last actor who ran any of add_to_cart / place_order / fetch_pdf */
+  userId           String?  @map("user_id")
+  userEmail        String?  @map("user_email")
+  userName         String?  @map("user_name")
 
   addToCartJson    String?  @map("add_to_cart_json")
   placeOrderJson   String?  @map("place_order_json")
@@ -38,6 +46,11 @@ model AddToCartOrder {
   @@index([marketplace])
   @@index([mpn])
   @@index([sku])
+  @@index([accountId])
+  @@index([shipTypes])
+  @@index([packType])
+  @@index([userId])
+  @@index([userEmail])
   @@index([addToCartStatus])
   @@index([placeOrderStatus])
   @@index([fetchPdfStatus])

@@ -55,7 +55,7 @@ async function startServer() {
   const info = Array.isArray(dbInfo) ? dbInfo[0] : dbInfo;
   if (!info?.has_add_to_cart_order) {
     throw new Error(
-      'AddToCartOrder table missing on Giga DB. Run: node scripts/create_add_to_cart_order_giga.js'
+      'AddToCartOrder table missing on Giga DB — create it to match prisma/schema.prisma'
     );
   }
 

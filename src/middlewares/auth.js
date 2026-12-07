@@ -127,3 +127,16 @@ export const authenticateToken = (req, res, next) => {
     });
   }
 };
+
+/** JWT user must be SUPER_ADMIN (internal service key not enough for destructive ops). */
+export const requireSuperAdmin = (req, res, next) => {
+  const role = String(req.user?.role || '').trim();
+  if (role !== 'SUPER_ADMIN') {
+    return res.status(403).json({
+      success: false,
+      error: 'Super admin only',
+      code: 'SUPER_ADMIN_REQUIRED',
+    });
+  }
+  return next();
+};

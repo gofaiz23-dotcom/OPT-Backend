@@ -1,19 +1,24 @@
-/** Homelegance Shop LA settings — mirrors Giga webScrapping/settings.py */
-
-function envOr(key, fallback) {
-  const v = (process.env[key] || '').trim();
-  return v || String(fallback);
-}
+/** Homelegance Shop LA + app defaults — keep secrets (user/pass) in .env only */
 
 function truthy(raw) {
   return ['true', '1', 'yes', 'on'].includes(String(raw || '').trim().toLowerCase());
 }
 
+/** Rate limit (was RATE_LIMIT_* in .env) */
+export const RATE_LIMIT_WINDOW_MS = 900000;
+export const RATE_LIMIT_MAX_REQUESTS = 500;
+
+const LOGIN_URL =
+  'https://shopla.homelegance.com/member/login.htm?websiteId=1';
+const OPEN_BROWSER = 'on';
+const HEADLESS = false;
+const BROWSER_CHANNEL = 'chrome';
+const PAGE_LOAD_MS = 90000;
+const BRAND_NAME = 'Homelegance';
+const SITE_ORIGIN = 'https://shopla.homelegance.com';
+
 export function getLoginUrl() {
-  return envOr(
-    'HOMELEGANCE_SCRAPE_LOGIN_URL',
-    'https://shopla.homelegance.com/member/login.htm?websiteId=1'
-  );
+  return LOGIN_URL;
 }
 
 export function getUsername() {
@@ -25,28 +30,27 @@ export function getPassword() {
 }
 
 export function openBrowser() {
-  return truthy(envOr('HOMELEGANCE_SCRAPE_OPEN_BROWSER', 'on'));
+  return truthy(OPEN_BROWSER);
 }
 
 export function getHeadless() {
-  return truthy(envOr('HOMELEGANCE_SCRAPE_HEADLESS', 'true'));
+  return Boolean(HEADLESS);
 }
 
 export function getBrowserChannel() {
-  return envOr('HOMELEGANCE_SCRAPE_BROWSER_CHANNEL', 'chrome').toLowerCase();
+  return String(BROWSER_CHANNEL).toLowerCase();
 }
 
 export function getPageLoadMs() {
-  const n = parseInt(envOr('HOMELEGANCE_SCRAPE_PAGE_LOAD_MS', '90000'), 10);
-  return Number.isFinite(n) ? Math.max(15000, n) : 90000;
+  return Math.max(15000, PAGE_LOAD_MS);
 }
 
 export function getBrandName() {
-  return envOr('HOMELEGANCE_SCRAPE_BRAND_NAME', 'Homelegance');
+  return BRAND_NAME;
 }
 
 export function getSiteOrigin() {
-  return 'https://shopla.homelegance.com';
+  return SITE_ORIGIN;
 }
 
 export function getChromiumLaunchOptions() {
